@@ -7,6 +7,7 @@ from unittest.mock import patch
 from embit import ec
 
 from nostr_relay_discovery import NostrRelayDiscovery
+from relays_geo_lookup import canonical_relay_url
 
 
 class FakeWebSocket:
@@ -115,6 +116,30 @@ class Nip42Tests(unittest.TestCase):
                     )
 
         asyncio.run(run_test())
+
+
+class CanonicalRelayUrlTests(unittest.TestCase):
+    def test_host_and_default_port_collapse(self):
+        self.assertEqual(canonical_relay_url("nos.lol:443"), "nos.lol")
+        self.assertEqual(canonical_relay_url("wss://nos.lol:443"), "wss://nos.lol")
+        self.assertEqual(canonical_relay_url("relay.example.com:8443"), "relay.example.com:8443")
+
+
+class NormalizeRelayUrlTests(unittest.TestCase):
+    def setUp(self):
+        self.discovery = NostrRelayDiscovery("wss://relay.example.com")
+
+    def test_default_wss_port_matches_bare_host(self):
+        bare = self.discovery.normalize_relay_url("wss://nos.lol")
+        with_port = self.discovery.normalize_relay_url("wss://nos.lol:443/")
+        self.assertEqual(bare, "wss://nos.lol")
+        self.assertEqual(with_port, bare)
+
+    def test_non_default_port_is_kept(self):
+        self.assertEqual(
+            self.discovery.normalize_relay_url("wss://relay.example.com:8443"),
+            "wss://relay.example.com:8443",
+        )
 
 
 if __name__ == "__main__":

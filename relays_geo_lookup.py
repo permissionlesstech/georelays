@@ -128,6 +128,24 @@ def clean_url(url: str) -> str:
     url = url.split(':')[0]
     return url
 
+def canonical_relay_url(url: str) -> str:
+    """Collapse host and host:443 so the CSV has one row per relay.
+
+    The map workflow strips the wss:// prefix before this script runs, so
+    both "host" and "host:443" show up here. :443 is the default for wss.
+    """
+    url = url.strip()
+    scheme = ''
+    rest = url
+    match = re.match(r'^(wss?://)(.*)$', url, flags=re.IGNORECASE)
+    if match:
+        scheme, rest = match.group(1).lower(), match.group(2)
+    host = rest.split('/')[0]
+    path = rest[len(host):]
+    if host.lower().endswith(':443'):
+        host = host[:-4]
+    return scheme + host + path
+
 async def resolve_and_locate(url: str, raw_url: str, geo_db: GeoIPDatabase) -> Optional[Tuple[str, str, str]]:
     """Resolves URL and looks up Geo location."""
     hostname = clean_url(url)
@@ -192,10 +210,22 @@ async def main():
         print("No URLs provided via input file or stdin.")
         return
 
-    print(f"Processing {len(urls)} relays...")
+    canonical_urls = []
+    seen = set()
+    for url in urls:
+        canonical = canonical_relay_url(url)
+        if not canonical or canonical in seen:
+            continue
+        seen.add(canonical)
+        canonical_urls.append(canonical)
+
+    if len(canonical_urls) != len(urls):
+        print(f"Collapsed {len(urls) - len(canonical_urls)} duplicate relay URLs (host vs host:443).")
+
+    print(f"Processing {len(canonical_urls)} relays...")
     
     # Process concurrently
-    tasks = [resolve_and_locate(url, url, db) for url in urls]
+    tasks = [resolve_and_locate(url, url, db) for url in canonical_urls]
     results = await asyncio.gather(*tasks)
     
     # Write Output
@@ -215,7 +245,7 @@ async def main():
                 success_count += 1
                 
     print(f"Results written to {args.output_file}")
-    print(f"Successfully resolved {success_count}/{len(urls)} relays.")
+    print(f"Successfully resolved {success_count}/{len(canonical_urls)} relays.")
 
 if __name__ == "__main__":
     try:
