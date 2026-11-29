@@ -123,28 +123,20 @@ def clean_url(url: str) -> str:
     """Extracts hostname from a Relay URL."""
     # Remove protocol
     url = re.sub(r'^wss?://', '', url)
-    # Remove path and port
-    url = url.split('/')[0]
-    url = url.split(':')[0]
-    return url
+    return re.split(r'[:/?#]', url, maxsplit=1)[0]
 
 def canonical_relay_url(url: str) -> str:
-    """Collapse host and host:443 so the CSV has one row per relay.
-
-    The map workflow strips the wss:// prefix before this script runs, so
-    both "host" and "host:443" show up here. :443 is the default for wss.
-    """
+    """Drop the scheme's default port for comparison. Scheme-less inputs use WSS."""
     url = url.strip()
     scheme = ''
     rest = url
     match = re.match(r'^(wss?://)(.*)$', url, flags=re.IGNORECASE)
     if match:
         scheme, rest = match.group(1).lower(), match.group(2)
-    host = rest.split('/')[0]
+    host = re.split(r'[/?#]', rest, maxsplit=1)[0]
     path = rest[len(host):]
-    if host.lower().endswith(':443'):
-        host = host[:-4]
-    return scheme + host + path
+    default_port = ':80' if scheme == 'ws://' else ':443'
+    return scheme + host.removesuffix(default_port) + path
 
 async def resolve_and_locate(url: str, raw_url: str, geo_db: GeoIPDatabase) -> Optional[Tuple[str, str, str]]:
     """Resolves URL and looks up Geo location."""
@@ -210,22 +202,23 @@ async def main():
         print("No URLs provided via input file or stdin.")
         return
 
-    canonical_urls = []
-    seen = set()
+    selected_urls = {}
     for url in urls:
         canonical = canonical_relay_url(url)
-        if not canonical or canonical in seen:
-            continue
-        seen.add(canonical)
-        canonical_urls.append(canonical)
+        # Keep a passing input spelling. Prefer the form without the default port when present.
+        if canonical and (canonical not in selected_urls or url.lower() == canonical.lower()):
+            selected_urls[canonical] = url
 
-    if len(canonical_urls) != len(urls):
-        print(f"Collapsed {len(urls) - len(canonical_urls)} duplicate relay URLs (host vs host:443).")
+    if len(selected_urls) != len(urls):
+        print(f"Collapsed {len(urls) - len(selected_urls)} duplicate relay URLs.")
 
-    print(f"Processing {len(canonical_urls)} relays...")
+    print(f"Processing {len(selected_urls)} relays...")
     
     # Process concurrently
-    tasks = [resolve_and_locate(url, url, db) for url in canonical_urls]
+    tasks = [
+        resolve_and_locate(canonical, raw_url, db)
+        for canonical, raw_url in selected_urls.items()
+    ]
     results = await asyncio.gather(*tasks)
     
     # Write Output
@@ -245,7 +238,7 @@ async def main():
                 success_count += 1
                 
     print(f"Results written to {args.output_file}")
-    print(f"Successfully resolved {success_count}/{len(canonical_urls)} relays.")
+    print(f"Successfully resolved {success_count}/{len(selected_urls)} relays.")
 
 if __name__ == "__main__":
     try:
