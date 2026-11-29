@@ -1,12 +1,18 @@
 import asyncio
+import csv
 import hashlib
 import json
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from embit import ec
 
 from nostr_relay_discovery import NostrRelayDiscovery
+from relays_geo_lookup import canonical_relay_url
 
 
 class FakeWebSocket:
@@ -115,6 +121,60 @@ class Nip42Tests(unittest.TestCase):
                     )
 
         asyncio.run(run_test())
+
+
+class CanonicalRelayUrlTests(unittest.TestCase):
+    def test_host_and_default_port_collapse(self):
+        self.assertEqual(canonical_relay_url("nos.lol:443"), "nos.lol")
+        self.assertEqual(canonical_relay_url("wss://nos.lol:443"), "wss://nos.lol")
+        self.assertEqual(canonical_relay_url("relay.example.com:8443"), "relay.example.com:8443")
+
+    def test_default_port_depends_on_scheme(self):
+        self.assertEqual(canonical_relay_url("ws://relay.example:80/chat"), "ws://relay.example/chat")
+        self.assertEqual(canonical_relay_url("ws://relay.example:443"), "ws://relay.example:443")
+        self.assertEqual(canonical_relay_url("wss://relay.example:80"), "wss://relay.example:80")
+        self.assertEqual(canonical_relay_url("relay.example:80"), "relay.example:80")
+
+    def test_csv_keeps_passing_url_and_prefers_omitted_default_port(self):
+        urls = [
+            "127.0.0.1:443/only",
+            "127.0.0.1:443/explicit-first", "127.0.0.1/explicit-first",
+            "wss://127.0.0.1/bare-first", "wss://127.0.0.1:443/bare-first",
+            "ws://127.0.0.1:80", "WS://127.0.0.1", "ws://127.0.0.1:443",
+            "ws://127.0.0.1:80/only",
+        ]
+        expected = [
+            "127.0.0.1:443/only", "127.0.0.1/explicit-first", "wss://127.0.0.1/bare-first",
+            "WS://127.0.0.1", "ws://127.0.0.1:443", "ws://127.0.0.1:80/only",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "geo.csv"
+            database.write_text("2130706433,2130706433,XX,,,,,10,20\n")
+            output = Path(tmp) / "relays.csv"
+            script = Path(__file__).resolve().parents[1] / "relays_geo_lookup.py"
+            subprocess.run(
+                [sys.executable, script, output, "--db", database],
+                input="\n".join(urls), text=True, capture_output=True, check=True,
+            )
+            with output.open(newline="") as f:
+                self.assertEqual([row["Relay URL"] for row in csv.DictReader(f)], expected)
+
+
+class NormalizeRelayUrlTests(unittest.TestCase):
+    def setUp(self):
+        self.discovery = NostrRelayDiscovery("wss://relay.example.com")
+
+    def test_default_wss_port_matches_bare_host(self):
+        bare = self.discovery.normalize_relay_url("wss://nos.lol")
+        with_port = self.discovery.normalize_relay_url("wss://nos.lol:443/")
+        self.assertEqual(bare, "wss://nos.lol")
+        self.assertEqual(with_port, bare)
+
+    def test_non_default_port_is_kept(self):
+        self.assertEqual(
+            self.discovery.normalize_relay_url("wss://relay.example.com:8443"),
+            "wss://relay.example.com:8443",
+        )
 
 
 if __name__ == "__main__":

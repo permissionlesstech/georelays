@@ -109,12 +109,18 @@ class NostrRelayDiscovery:
             return False
     
     def normalize_relay_url(self, url: str) -> str:
-        """Normalize relay URL (remove trailing slashes, etc.)"""
+        """Normalize relay URL (lowercase, drop trailing slash and default port).
+
+        wss://host and wss://host:443 are the same relay. Keeping both lets
+        bitchat spend two of the five nearest-geohash slots on one server.
+        """
         url = url.strip().lower()
         match = re.match(r'^(wss://[^/]+)/?$', url)
 
         if match:
             matched_url = match.group(1)
+            if matched_url.endswith(':443'):
+                matched_url = matched_url[:-4]
             logger.debug(f"matched url: {matched_url}")
             return matched_url
         else:
