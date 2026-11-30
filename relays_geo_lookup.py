@@ -11,6 +11,9 @@ import bisect
 import asyncio
 import re
 import argparse
+import stat
+import tempfile
+from pathlib import Path
 from typing import List, Tuple, Optional, Dict
 
 # Configuration
@@ -182,11 +185,6 @@ async def main():
     
     args = parser.parse_args()
     
-    # Setup DB
-    db = GeoIPDatabase(args.db)
-    db.ensure_db_exists()
-    db.load()
-    
     # Read URLs
     urls = []
     if args.input:
@@ -199,8 +197,13 @@ async def main():
             urls = [line.strip() for line in sys.stdin if line.strip()]
     
     if not urls:
-        print("No URLs provided via input file or stdin.")
-        return
+        print("No relay URLs supplied. CSV update skipped.", file=sys.stderr)
+        return 1
+
+    # Setup DB
+    db = GeoIPDatabase(args.db)
+    db.ensure_db_exists()
+    db.load()
 
     selected_urls = {}
     for url in urls:
@@ -221,28 +224,32 @@ async def main():
     ]
     results = await asyncio.gather(*tasks)
     
-    # Write Output
-    success_count = 0
-    with open(args.output_file, 'w', newline='') as f:
-        # The bash script outputs: "Relay URL,Latitude,Longitude" header
-        # And: url,lat,lon lines.
-        # It creates the file fresh.
-        writer = csv.writer(f)
-        writer.writerow(["Relay URL", "Latitude", "Longitude"])
-        
-        for res in results:
-            if res:
-                url, lat, lon = res
-                print(f"{url}: latitude={lat}, longitude={lon}")
-                writer.writerow([url, lat, lon])
-                success_count += 1
-                
+    located_relays = [result for result in results if result is not None]
+    if not located_relays:
+        print("No relays could be geolocated. CSV update skipped.", file=sys.stderr)
+        return 1
+
+    output = Path(args.output_file)
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        candidate = Path(directory) / output.name
+        with candidate.open("w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Relay URL", "Latitude", "Longitude"])
+            writer.writerows(located_relays)
+        if output.exists():
+            candidate.chmod(stat.S_IMODE(output.stat().st_mode))
+        candidate.replace(output)
+
+    for url, lat, lon in located_relays:
+        print(f"{url}: latitude={lat}, longitude={lon}")
     print(f"Results written to {args.output_file}")
-    print(f"Successfully resolved {success_count}/{len(selected_urls)} relays.")
+    print(f"Successfully resolved {len(located_relays)}/{len(selected_urls)} relays.")
+    return 0
+
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        sys.exit(asyncio.run(main()))
     except KeyboardInterrupt:
         print("\nInterrupted.")
         sys.exit(1)
