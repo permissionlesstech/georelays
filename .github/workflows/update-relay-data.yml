@@ -49,8 +49,12 @@ jobs:
         python3 nostr_relay_discovery.py wss://relay.damus.io --output relay_discovery_results.json --batch-size 20
     
     - name: Update relay geolocation data
+      shell: bash
       run: |
-        cat relay_discovery_results.json | jq .functioning_relays[] | ./filter_bitchat_relays.sh | sed 's|^wss://||' | python3 relays_geo_lookup.py nostr_relays.csv
+        jq -r '.functioning_relays[]' relay_discovery_results.json \
+          | ./filter_bitchat_relays.sh \
+          | sed 's|^wss://||' \
+          | python3 relays_geo_lookup.py nostr_relays.csv
     
     - name: Check for changes
       id: git-check

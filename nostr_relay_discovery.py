@@ -191,7 +191,8 @@ class NostrRelayDiscovery:
         return event
 
     async def receive_with_auth(
-        self, websocket, relay_url: str, timeout: float, request_message=None
+        self, websocket, relay_url: str, timeout: float, request_message=None,
+        *, sign_auth_event=None,
     ):
         """Receive one application message, completing NIP-42 if challenged.
 
@@ -218,7 +219,10 @@ class NostrRelayDiscovery:
             if len(data) < 2 or not isinstance(data[1], str):
                 raise ValueError("relay sent a malformed NIP-42 AUTH challenge")
 
-            auth_event = self.build_auth_event(relay_url, data[1])
+            if sign_auth_event is None:
+                auth_event = self.build_auth_event(relay_url, data[1])
+            else:
+                auth_event = await sign_auth_event(relay_url, data[1])
             await websocket.send(json.dumps(["AUTH", auth_event]))
             logger.debug(f"Sent NIP-42 AUTH response to {relay_url}")
 
