@@ -6,18 +6,20 @@ This project is organized as follows:
 - `nostr_relay_discovery.py` - Python script for discovering functioning Nostr relays
 - `filter_bitchat_relays.sh` - Shell script to filter relays for BitChat capability
 - `relays_geo_lookup.py` - Python script to geolocate relay servers
-- `nostr_relays.csv` - The main output file with relay URLs and geolocation data
+- `nostr_relays.csv` - Geolocated BitChat-compatible relays
+- `relay_discovery_results.json` - Full functioning relay discovery output
 
 ## Directories
-- `/assets` - Contains generated images and other static resources
-  - `relay_count_chart.png` - Chart showing relay count history
+- `/assets` - Contains generated images and interactive visuals
+  - `bitchat_relay_count_chart.png` - Historical BitChat-compatible relay count chart
+  - `total_relay_count_chart.png` - Historical total functioning relay count chart
+  - `relay_locations_static.png` - Global map of BitChat-compatible relays
+  - `relay_locations_heatmap.png` - Global relay density heatmap
+  - `relay_locations_interactive.html` - Interactive clustered relay map
 - `/scripts` - Utility scripts for analysis and visualization
-  - `track_relay_counts.py` - Script for analyzing relay count changes
+  - `track_relay_counts.py` - Script for analyzing historical relay count trends
+  - `generate_relay_map.py` - Script for generating world maps and heatmaps
 - `/.github/workflows` - GitHub Actions workflow definitions
-  - `update-relay-data.yml` - Workflow that updates relay data daily
-  - `relay-count-tracker.yml` - Workflow that tracks relay count changes
-
-## GitHub Workflows
-The project uses two automated workflows:
-1. `update-relay-data.yml` - Runs daily at 6:00 AM UTC to update the relay data
-2. `relay-count-tracker.yml` - Runs after the update workflow to track and visualize changes
+  - `update-relay-data.yml` - Runs daily at 6:00 AM UTC to update relay data
+  - `relay-count-tracker.yml` - Runs after the data update to regenerate historical trend charts
+  - `relay-maps.yml` - Runs after chart tracking to regenerate location maps
