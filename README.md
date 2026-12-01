@@ -77,11 +77,13 @@ Python script with `--help` for the full command reference.
 
 ## Live snapshots
 
-The dataset and visuals are refreshed daily by GitHub Actions.
+The dataset and visuals are refreshed daily by GitHub Actions, tracking the
+full historical timeline (over a year of daily snapshots) with a 14-day
+moving average.
 
-| BitChat-compatible relays | All functioning relays |
-| --- | --- |
-| ![BitChat-compatible relay count over time](assets/bitchat_relay_count_chart.png) | ![Total functioning relay count over time](assets/total_relay_count_chart.png) |
+![BitChat-compatible relay count over time](assets/bitchat_relay_count_chart.png)
+
+![Total functioning relay count over time](assets/total_relay_count_chart.png)
 
 For a closer look, open the
 [interactive map](assets/relay_locations_interactive.html) or view the
