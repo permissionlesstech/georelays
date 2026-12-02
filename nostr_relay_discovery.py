@@ -3,111 +3,211 @@
 Nostr Relay Discovery Tool
 
 This tool discovers Nostr relays by performing breadth-first search through
-follow lists (kind 3 events) and analyzing relay tags to build a network map.
+relay lists (kind 10002) and follow lists (kind 3) to build a network map.
 """
 
+import argparse
 import asyncio
-import hashlib
+import base64
+from collections import deque
+from dataclasses import dataclass, field
+import heapq
+import ipaddress
 import json
 import logging
 import os
 import re
-import time
-import argparse
 import secrets
-import base64
-from collections import deque
-from dataclasses import dataclass, field
-from typing import Set, List, Dict, Optional, Tuple
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
+
+from embit import ec
 import websockets
 import websockets.exceptions
-from embit import ec
 
+from nostr_net import (
+    AsyncDNSResolver,
+    NostrSigner,
+    compact_json,
+    create_shared_ssl_context,
+    dns_executor_scope,
+    load_nostr_private_key,
+    safe_concurrency,
+    verify_bitchat_on_websocket,
+)
 
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
+    format="%(asctime)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger(__name__)
 
-# Save progress every N relays processed
-SAVE_POINT = 10
+# Save progress every N relays processed (throttled by time)
+SAVE_POINT = 50
+DEFAULT_CONCURRENCY = 250
+DEFAULT_FETCH_CONCURRENCY = 48
+DEFAULT_KIND3_FALLBACK_CONCURRENCY = 15
+DEFAULT_DNS_CONCURRENCY = 24
+DEFAULT_FETCH_TIMEOUT = 10.0
+DEFAULT_IDLE_TIMEOUT = 3.0
+DEFAULT_CLOSE_TIMEOUT = 0.5
+DEFAULT_BITCHAT_TIMEOUT = 4.5
+DEFAULT_SAVE_INTERVAL = 5.0
+NIP65_FALLBACK_THRESHOLD = 1
+
+_UNROUTABLE_SUFFIXES = (
+    ".onion",
+    ".i2p",
+    ".local",
+    ".localhost",
+    ".internal",
+    ".lan",
+    ".home",
+    ".arpa",
+    ".example",
+    ".invalid",
+    ".test",
+)
+
+_RELAY_URL_PATTERN = re.compile(
+    r"^wss?://[a-zA-Z0-9.-]+(?:\:[0-9]+)?(?:/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=-]*)?$"
+)
+_NORMALIZE_WSS_PATTERN = re.compile(r"^(wss://[^/]+)/?$")
+
 
 @dataclass
 class RelayDiscoveryStats:
     """Statistics for the relay discovery process"""
+
     total_relays_found: int = 0
     functioning_relays: int = 0
     events_processed: int = 0
     existing_relays_verified: int = 0
     existing_relays_failed: int = 0
+    bitchat_relays: int = 0
     start_time: float = field(default_factory=time.time)
-    
+
     def print_stats(self):
         """Print current statistics"""
         elapsed = time.time() - self.start_time
-        print(f"\n=== Discovery Statistics ===")
+        print("\n=== Discovery Statistics ===")
         print(f"Elapsed time: {elapsed:.2f} seconds")
         print(f"Total relays found: {self.total_relays_found}")
         print(f"Functioning relays: {self.functioning_relays}")
         print(f"Events processed: {self.events_processed}")
         if self.existing_relays_verified > 0 or self.existing_relays_failed > 0:
             print(f"Existing relays verified: {self.existing_relays_verified}")
-            print(f"Existing relays failed verification: {self.existing_relays_failed}")
-        print(f"Success rate: {(self.functioning_relays/max(1, self.total_relays_found)*100):.1f}%")
+            print(
+                f"Existing relays failed verification: {self.existing_relays_failed}"
+            )
+        if self.bitchat_relays > 0:
+            print(f"BitChat-compatible relays: {self.bitchat_relays}")
+        total_checked = max(
+            1,
+            self.total_relays_found
+            + self.existing_relays_verified
+            + self.existing_relays_failed,
+        )
+        print(f"Success rate: {(self.functioning_relays / total_checked * 100):.1f}%")
 
 
 class NostrRelayDiscovery:
-    """Nostr relay discovery tool using breadth-first search through follow lists"""
-    
-    def __init__(self, initial_relay: str, max_depth: int = 3, connection_timeout: int = 5, output_file: str = "relay_discovery_results.json", save_point: int = SAVE_POINT, batch_size: int = 10, private_key: Optional[str] = None):
+    """Nostr relay discovery tool using async worker-pool BFS."""
+
+    def __init__(
+        self,
+        initial_relay: str,
+        max_depth: int = 3,
+        connection_timeout: int = 5,
+        output_file: str = "relay_discovery_results.json",
+        save_point: int = SAVE_POINT,
+        batch_size: int = DEFAULT_CONCURRENCY,
+        private_key: Optional[str] = None,
+        *,
+        fetch_concurrency: Optional[int] = None,
+        dns_concurrency: int = DEFAULT_DNS_CONCURRENCY,
+        fetch_timeout: float = DEFAULT_FETCH_TIMEOUT,
+        idle_timeout: float = DEFAULT_IDLE_TIMEOUT,
+        close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
+        check_bitchat: bool = False,
+        bitchat_output_file: Optional[str] = None,
+        bitchat_timeout: float = DEFAULT_BITCHAT_TIMEOUT,
+        prefer_nip65: bool = True,
+        save_interval: float = DEFAULT_SAVE_INTERVAL,
+    ):
         self.initial_relay = initial_relay
         self.max_depth = max_depth
         self.connection_timeout = connection_timeout
         self.output_file = output_file
-        self.save_point = save_point
-        self.batch_size = batch_size
+        self.save_point = max(1, int(save_point))
+        self.batch_size = safe_concurrency(batch_size)
+        self.fetch_concurrency = max(
+            1,
+            min(
+                self.batch_size,
+                DEFAULT_FETCH_CONCURRENCY
+                if fetch_concurrency is None
+                else int(fetch_concurrency),
+            ),
+        )
+        self.dns_concurrency = max(1, int(dns_concurrency))
+        self.fetch_timeout = float(fetch_timeout)
+        self.idle_timeout = float(idle_timeout)
+        self.close_timeout = float(close_timeout)
+        self.check_bitchat = bool(check_bitchat or bitchat_output_file)
+        self.bitchat_output_file = bitchat_output_file
+        self.bitchat_timeout = float(bitchat_timeout)
+        self.prefer_nip65 = bool(prefer_nip65)
+        self.save_interval = float(save_interval)
+
         self.private_key = self._load_private_key(private_key)
-        
+        self._signer = NostrSigner(self.private_key)
+        self._ssl_context = create_shared_ssl_context()
+        self._dns_resolver = AsyncDNSResolver(
+            dns_concurrency=self.dns_concurrency,
+            ipv4_timeout=min(2.0, float(self.connection_timeout)),
+        )
+
         # Discovery state
-        self.to_visit: deque = deque()  # (relay_url, depth) - will be populated by load_existing_results
+        self.to_visit: deque = deque()
         self.to_visit_set: Set[str] = set()
         self.visited_relays: Set[str] = set()
+        self.fetched_relays: Set[str] = set()
         self.functioning_relays: Set[str] = set()
-        
+        self.bitchat_relays: Set[str] = set()
+        self._bitchat_checked: Set[str] = set()
+        self._existing_relays: Set[str] = set()
+
+        # Persistent URL validation/normalization cache across all events
+        self._url_norm_cache: Dict[str, str] = {}
+
         # Statistics
         self.stats = RelayDiscoveryStats()
-        
-        # Regex for validating relay URLs
-        self.relay_url_pattern = re.compile(
-            r'^wss?://[a-zA-Z0-9.-]+(?:\:[0-9]+)?(?:/[a-zA-Z0-9._~:/?#[\]@!$&\'()*+,;=-]*)?$'
-        )
-    
+
+        # Compiled regex for validating relay URLs (kept as attribute for compatibility)
+        self.relay_url_pattern = _RELAY_URL_PATTERN
+
     def is_valid_relay_url(self, url: str) -> bool:
         """Validate if a URL looks like a valid relay URL"""
         if not url or not isinstance(url, str):
             return False
-        
-        # Clean up the URL
+
         url = url.strip()
-        
-        # Check basic format
         if not self.relay_url_pattern.match(url):
             return False
-        
-        # Parse and validate
+
         try:
             parsed = urlparse(url)
             return (
-                parsed.scheme in ['ws', 'wss'] and
-                parsed.netloc and
-                len(parsed.netloc) > 0
+                parsed.scheme in ("ws", "wss")
+                and bool(parsed.netloc)
+                and len(parsed.netloc) > 0
             )
         except Exception:
             return False
-    
+
     def normalize_relay_url(self, url: str) -> str:
         """Normalize relay URL (lowercase, drop trailing slash and default port).
 
@@ -115,17 +215,55 @@ class NostrRelayDiscovery:
         bitchat spend two of the five nearest-geohash slots on one server.
         """
         url = url.strip().lower()
-        match = re.match(r'^(wss://[^/]+)/?$', url)
+        match = _NORMALIZE_WSS_PATTERN.match(url)
 
         if match:
             matched_url = match.group(1)
-            if matched_url.endswith(':443'):
+            if matched_url.endswith(":443"):
                 matched_url = matched_url[:-4]
-            logger.debug(f"matched url: {matched_url}")
+            logger.debug("matched url: %s", matched_url)
             return matched_url
-        else:
-            return ''
-    
+        return ""
+
+    @staticmethod
+    def _is_public_routable_host(url: str) -> bool:
+        """Filter out unroutable/local/Tor/single-label hostnames scraped from events."""
+        host = (urlparse(url).hostname or "").lower().rstrip(".")
+        if not host or "." not in host:
+            return False
+        if host.endswith(_UNROUTABLE_SUFFIXES):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            return ip.is_global
+        except ValueError:
+            return True
+
+    def _validate_and_normalize_cached(self, raw: Any) -> str:
+        """Fast cached URL validation + normalization for hot tag-scanning loops."""
+        if not raw or not isinstance(raw, str):
+            return ""
+        cached = self._url_norm_cache.get(raw)
+        if cached is not None:
+            return cached
+
+        # Cheap prefix rejection before regex/urlparse (eliminates >95% of p-tags)
+        stripped = raw.strip()
+        if len(stripped) < 9 or (
+            not stripped.startswith(("wss://", "WSS://", "Wss://"))
+            and not stripped.lower().startswith("wss://")
+        ):
+            self._url_norm_cache[raw] = ""
+            return ""
+
+        result = ""
+        if self.is_valid_relay_url(stripped):
+            candidate = self.normalize_relay_url(stripped)
+            if candidate and self._is_public_routable_host(candidate):
+                result = candidate
+        self._url_norm_cache[raw] = result
+        return result
+
     def generate_subscription_id(self) -> str:
         """Generate a random subscription ID using 16 random bytes encoded as base64"""
         random_bytes = secrets.token_bytes(16)
@@ -134,75 +272,27 @@ class NostrRelayDiscovery:
     @staticmethod
     def _load_private_key(private_key_hex: Optional[str]) -> ec.PrivateKey:
         """Load a configured Nostr secret or generate an ephemeral discovery key."""
-        if private_key_hex is None:
-            while True:
-                try:
-                    return ec.PrivateKey(secrets.token_bytes(32))
-                except ValueError:
-                    continue
-
-        try:
-            secret = bytes.fromhex(private_key_hex)
-        except ValueError as exc:
-            raise ValueError("--private-key must be 64 hexadecimal characters") from exc
-
-        if len(secret) != 32:
-            raise ValueError("--private-key must be 64 hexadecimal characters")
-
-        try:
-            return ec.PrivateKey(secret)
-        except ValueError as exc:
-            raise ValueError(
-                "--private-key is not a valid secp256k1 secret"
-            ) from exc
+        return load_nostr_private_key(private_key_hex, arg_name="--private-key")
 
     def build_auth_event(self, relay_url: str, challenge: str) -> Dict:
         """Build and sign a NIP-42 kind 22242 authentication event."""
-        pubkey = self.private_key.xonly().hex()
-        event = {
-            "pubkey": pubkey,
-            "created_at": int(time.time()),
-            "kind": 22242,
-            "tags": [
-                ["relay", relay_url],
-                ["challenge", challenge],
-            ],
-            "content": "",
-        }
-        serialized = json.dumps(
-            [
-                0,
-                event["pubkey"],
-                event["created_at"],
-                event["kind"],
-                event["tags"],
-                event["content"],
-            ],
-            separators=(",", ":"),
-            ensure_ascii=False,
-        ).encode()
-        event_id = hashlib.sha256(serialized).digest()
-        event["id"] = event_id.hex()
-        signature = self.private_key.schnorr_sign(event_id)
-        public_key = ec.PublicKey.from_xonly(bytes.fromhex(pubkey))
-        if not public_key.schnorr_verify(signature, event_id):
-            raise RuntimeError("generated an invalid BIP-340 signature")
-        event["sig"] = signature.serialize().hex()
-        return event
+        return self._signer.build_auth_event(
+            relay_url, challenge, created_at=int(time.time())
+        )
 
-    async def receive_with_auth(
+    async def _receive_with_auth_state(
         self, websocket, relay_url: str, timeout: float, request_message=None
-    ):
+    ) -> Tuple[Any, bool]:
         """Receive one application message, completing NIP-42 if challenged.
 
-        Some relays reject the request that triggered authentication before
-        processing the AUTH response. When ``request_message`` is supplied, it
-        is sent again after authentication succeeds.
+        Returns ``(data, authenticated_during_call)``.
         """
-        deadline = asyncio.get_running_loop().time() + timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        did_auth = False
 
         while True:
-            remaining = deadline - asyncio.get_running_loop().time()
+            remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError
 
@@ -210,23 +300,20 @@ class NostrRelayDiscovery:
             data = json.loads(response)
 
             if not isinstance(data, list) or not data:
-                return data
+                return data, did_auth
 
             if data[0] != "AUTH":
-                return data
+                return data, did_auth
 
             if len(data) < 2 or not isinstance(data[1], str):
                 raise ValueError("relay sent a malformed NIP-42 AUTH challenge")
 
             auth_event = self.build_auth_event(relay_url, data[1])
-            await websocket.send(json.dumps(["AUTH", auth_event]))
-            logger.debug(f"Sent NIP-42 AUTH response to {relay_url}")
+            await websocket.send(compact_json(["AUTH", auth_event]))
+            logger.debug("Sent NIP-42 AUTH response to %s", relay_url)
 
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                raise asyncio.TimeoutError
             while True:
-                remaining = deadline - asyncio.get_running_loop().time()
+                remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise asyncio.TimeoutError
                 auth_response = json.loads(
@@ -247,381 +334,675 @@ class NostrRelayDiscovery:
                         raise PermissionError(
                             f"NIP-42 authentication failed: {reason}"
                         )
+                    did_auth = True
                     break
 
-            logger.debug(f"NIP-42 authentication succeeded with {relay_url}")
+            logger.debug("NIP-42 authentication succeeded with %s", relay_url)
             if request_message is not None:
-                await websocket.send(json.dumps(request_message))
-                logger.debug(f"Resent request after NIP-42 authentication: {relay_url}")
-    
+                await websocket.send(compact_json(request_message))
+                logger.debug(
+                    "Resent request after NIP-42 authentication: %s", relay_url
+                )
+
+    async def receive_with_auth(
+        self, websocket, relay_url: str, timeout: float, request_message=None
+    ):
+        """Receive one application message, completing NIP-42 if challenged.
+
+        Some relays reject the request that triggered authentication before
+        processing the AUTH response. When ``request_message`` is supplied, it
+        is sent again after authentication succeeds.
+        """
+        data, _ = await self._receive_with_auth_state(
+            websocket, relay_url, timeout, request_message
+        )
+        return data
+
+    async def _probe_on_socket(
+        self, websocket, relay_url: str
+    ) -> Tuple[bool, bool]:
+        """Validate Nostr protocol responsiveness on an already-open WebSocket.
+
+        Returns ``(is_functioning, authenticated_on_socket)``.
+        """
+        subscription_id = self.generate_subscription_id()
+        req_msg = ["REQ", subscription_id, {"kinds": [1], "limit": 1}]
+        await websocket.send(compact_json(req_msg))
+
+        try:
+            data, did_auth = await self._receive_with_auth_state(
+                websocket, relay_url, float(self.connection_timeout), req_msg
+            )
+        except asyncio.TimeoutError:
+            logger.debug("Timeout waiting for response from %s", relay_url)
+            return False, False
+
+        if not isinstance(data, list) or len(data) < 2:
+            logger.debug("Invalid Nostr message format from %s", relay_url)
+            return False, did_auth
+
+        message_type = data[0]
+        message_subscription_id = data[1]
+
+        if message_subscription_id != subscription_id:
+            logger.debug(
+                "Subscription ID mismatch from %s: expected %s, got %s",
+                relay_url,
+                subscription_id,
+                message_subscription_id,
+            )
+            return False, did_auth
+
+        if message_type in ("EVENT", "EOSE"):
+            await websocket.send(compact_json(["CLOSE", subscription_id]))
+            return True, did_auth
+
+        if message_type == "NOTICE":
+            notice_message = data[2] if len(data) > 2 else "unknown"
+            logger.debug("Received NOTICE from %s: %s", relay_url, notice_message)
+            return False, did_auth
+
+        logger.debug("Unexpected message type from %s: %s", relay_url, message_type)
+        return False, did_auth
+
+    async def _fetch_filter_on_socket(
+        self,
+        websocket,
+        relay_url: str,
+        filter_req: Dict[str, Any],
+        allowed_kinds: Tuple[int, ...],
+        *,
+        overall_timeout: Optional[float] = None,
+        idle_timeout: Optional[float] = None,
+    ) -> List[Dict]:
+        """Fetch events matching ``filter_req`` on an already-open WebSocket."""
+        events: List[Dict] = []
+        limit = int(filter_req.get("limit", 300))
+        subscription_id = self.generate_subscription_id()
+        req_msg = ["REQ", subscription_id, filter_req]
+        await websocket.send(compact_json(req_msg))
+
+        loop = asyncio.get_running_loop()
+        total_budget = (
+            self.fetch_timeout if overall_timeout is None else float(overall_timeout)
+        )
+        idle_budget = (
+            self.idle_timeout if idle_timeout is None else float(idle_timeout)
+        )
+        deadline = loop.time() + total_budget
+
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            step_timeout = min(idle_budget, remaining)
+            try:
+                data, _ = await self._receive_with_auth_state(
+                    websocket, relay_url, step_timeout, req_msg
+                )
+            except asyncio.TimeoutError:
+                # Relay stopped streaming without EOSE; do not stall up to 30s.
+                break
+            except (json.JSONDecodeError, ValueError) as exc:
+                logger.debug("Failed to parse message from %s: %s", relay_url, exc)
+                continue
+
+            if not isinstance(data, list) or len(data) < 2:
+                continue
+
+            msg_type = data[0]
+            if msg_type == "EVENT" and data[1] == subscription_id and len(data) >= 3:
+                event = data[2]
+                if isinstance(event, dict) and event.get("kind") in allowed_kinds:
+                    events.append(event)
+                    if len(events) >= limit:
+                        break
+            elif msg_type == "EOSE" and data[1] == subscription_id:
+                break
+            elif msg_type == "CLOSED" and data[1] == subscription_id:
+                # Subscription permanently closed (AUTH retries already handled)
+                break
+
+        try:
+            await websocket.send(compact_json(["CLOSE", subscription_id]))
+        except Exception:
+            pass
+
+        return events
+
+    async def _fetch_discovery_events_on_socket(
+        self,
+        websocket,
+        relay_url: str,
+        *,
+        kind3_sem: Optional[asyncio.Semaphore] = None,
+    ) -> List[Dict]:
+        """Fetch discovery events on an open WebSocket.
+
+        By default (``prefer_nip65=True``), queries compact NIP-65 relay lists
+        (kind 10002) first — ~8x less bandwidth and higher unique relay yield —
+        and falls back to follow lists (kind 3) only when a relay has fewer than
+        ``NIP65_FALLBACK_THRESHOLD`` kind 10002 events.
+        """
+        if not self.prefer_nip65:
+            return await self._fetch_filter_on_socket(
+                websocket,
+                relay_url,
+                {"kinds": [3, 10002], "limit": 300},
+                (3, 10002),
+            )
+
+        events = await self._fetch_filter_on_socket(
+            websocket,
+            relay_url,
+            {"kinds": [10002], "limit": 300},
+            (10002,),
+        )
+        if len(events) < NIP65_FALLBACK_THRESHOLD:
+            if kind3_sem is not None:
+                async with kind3_sem:
+                    fallback_events = await self._fetch_filter_on_socket(
+                        websocket,
+                        relay_url,
+                        {"kinds": [3], "limit": 30},
+                        (3,),
+                        overall_timeout=min(self.fetch_timeout, 6.0),
+                        idle_timeout=min(self.idle_timeout, 2.0),
+                    )
+            else:
+                fallback_events = await self._fetch_filter_on_socket(
+                    websocket,
+                    relay_url,
+                    {"kinds": [3], "limit": 30},
+                    (3,),
+                    overall_timeout=min(self.fetch_timeout, 6.0),
+                    idle_timeout=min(self.idle_timeout, 2.0),
+                )
+            events.extend(fallback_events)
+        return events
+
     async def test_relay_connection(self, relay_url: str) -> bool:
         """Test if a relay is functioning by attempting to connect and validate Nostr protocol responses"""
         try:
-            logger.debug(f"Testing connection to {relay_url}")
-            
-            async with websockets.connect(
+            logger.debug("Testing connection to %s", relay_url)
+            connect_kwargs = await self._dns_resolver.prepare_connect_kwargs(
                 relay_url,
-                open_timeout=self.connection_timeout,
-                close_timeout=5,
-                max_size=2**20,  # 1MB max message size
-                ping_interval=None  # Disable ping
-            ) as websocket:
-                # Send a simple REQ to test functionality
-                subscription_id = self.generate_subscription_id()
-                test_filter = {
-                    "kinds": [1],
-                    "limit": 1
-                }
-                req_msg = ["REQ", subscription_id, test_filter]
-                await websocket.send(json.dumps(req_msg))
-                logger.debug(f"Sent REQ with subscription ID: {subscription_id}")
-                
-                # Wait for a response and validate it's a proper Nostr protocol message
-                try:
-                    data = await self.receive_with_auth(
-                        websocket, relay_url, 5.0, req_msg
-                    )
-                    logger.debug(f"Received response: {str(data)[:200]}...")
-                    
-                    try:
-                        # Check if it's a valid Nostr protocol message
-                        if not isinstance(data, list) or len(data) < 2:
-                            logger.debug(f"Invalid Nostr message format from {relay_url}: not a list or too short")
-                            return False
-                        
-                        message_type = data[0]
-                        message_subscription_id = data[1]
-                        
-                        # Validate subscription ID matches
-                        if message_subscription_id != subscription_id:
-                            logger.debug(f"Subscription ID mismatch from {relay_url}: expected {subscription_id}, got {message_subscription_id}")
-                            return False
-                        
-                        # Check for valid Nostr protocol message types
-                        if message_type == "EVENT":
-                            logger.debug(f"✓ Received EVENT from {relay_url}")
-                            # Send CLOSE to clean up
-                            close_msg = ["CLOSE", subscription_id]
-                            await websocket.send(json.dumps(close_msg))
-                            return True
-                        elif message_type == "EOSE":
-                            logger.warning(f"Received EOSE immediately from {relay_url} - relay has no events (unusual)")
-                            # Send CLOSE to clean up
-                            close_msg = ["CLOSE", subscription_id]
-                            await websocket.send(json.dumps(close_msg))
-                            return True
-                        elif message_type == "NOTICE":
-                            notice_message = data[2] if len(data) > 2 else "unknown"
-                            logger.debug(f"Received NOTICE from {relay_url}: {notice_message}")
-                            return False
-                        else:
-                            logger.debug(f"Unexpected message type from {relay_url}: {message_type}")
-                            return False
-                            
-                    except (json.JSONDecodeError, ValueError) as e:
-                        logger.debug(f"Invalid JSON response from {relay_url}: {e}")
-                        return False
-                        
-                except asyncio.TimeoutError:
-                    logger.debug(f"Timeout waiting for response from {relay_url}")
-                    return False
-                    
-        except Exception as e:
-            logger.debug(f"Failed to connect to {relay_url}: {e}")
+                ssl_context=self._ssl_context,
+                open_timeout=float(self.connection_timeout),
+                close_timeout=self.close_timeout,
+            )
+            if connect_kwargs is None:
+                return False
+
+            async with websockets.connect(relay_url, **connect_kwargs) as websocket:
+                is_ok, _ = await self._probe_on_socket(websocket, relay_url)
+                return is_ok
+        except Exception as exc:
+            logger.debug("Failed to connect to %s: %s", relay_url, exc)
             return False
-    
+
     async def test_relays_connections(self, relay_urls: List[str]) -> Dict[str, bool]:
         """Test multiple relays concurrently and return a dict of relay_url -> functioning status"""
         if not relay_urls:
             return {}
-        
-        logger.info(f"Testing {len(relay_urls)} relays concurrently")
-        
-        # Create tasks for concurrent testing
-        tasks = []
-        for relay_url in relay_urls:
-            task = asyncio.create_task(self.test_relay_connection(relay_url))
-            tasks.append((relay_url, task))
-        
-        # Wait for all tasks to complete
-        results = {}
-        for relay_url, task in tasks:
-            try:
-                is_functioning = await task
-                results[relay_url] = is_functioning
-                if is_functioning:
-                    logger.info(f"✓ Relay {relay_url} is functioning")
-                else:
-                    logger.warning(f"✗ Relay {relay_url} is not functioning")
-            except Exception as e:
-                logger.error(f"Error testing relay {relay_url}: {e}")
-                results[relay_url] = False
-        
+
+        logger.info("Testing %d relays concurrently", len(relay_urls))
+        sem = asyncio.Semaphore(self.batch_size)
+
+        async def _bounded_test(url: str) -> Tuple[str, bool]:
+            async with sem:
+                return url, await self.test_relay_connection(url)
+
+        pairs = await asyncio.gather(*(_bounded_test(u) for u in relay_urls))
+        results = dict(pairs)
         functioning_count = sum(1 for status in results.values() if status)
-        logger.info(f"Batch test completed: {functioning_count}/{len(relay_urls)} relays functioning")
-        
+        logger.info(
+            "Batch test completed: %d/%d relays functioning",
+            functioning_count,
+            len(relay_urls),
+        )
         return results
-    
+
     async def fetch_events(self, relay_url: str) -> List[Dict]:
-        """Fetch kind 3 events (follow lists) or kind 10002 (NIP-66) from a relay"""
-        follow_events = []
-        
+        """Fetch kind 10002 (NIP-65) and/or kind 3 (follow list) events from a relay"""
+        follow_events: List[Dict] = []
         try:
-            logger.info(f"Fetching follow lists from {relay_url}")
-            
-            async with websockets.connect(
+            logger.debug("Fetching discovery events from %s", relay_url)
+            connect_kwargs = await self._dns_resolver.prepare_connect_kwargs(
                 relay_url,
-                open_timeout=self.connection_timeout,
-                close_timeout=5,
-                max_size=2**20
-            ) as websocket:
-                
-                filter_req = {
-                    "kinds": [3, 10002],
-                    "limit": 300,
-                }
-                
-                subscription_id = self.generate_subscription_id()
-                req_msg = ["REQ", subscription_id, filter_req]
-                
-                await websocket.send(json.dumps(req_msg))
-                logger.debug(f"Sent request: {req_msg}")
-                
-                # Collect events until EOSE
-                start_time = time.time()
-                timeout_duration = 30.0
-                
-                while time.time() - start_time < timeout_duration:
-                    try:
-                        data = await self.receive_with_auth(
-                            websocket, relay_url, 5.0, req_msg
-                        )
-                        
-                        if data[0] == "EVENT" and data[1] == subscription_id:
-                            event = data[2]
-                            if event.get("kind") == 3 or event.get("kind") == 10002:
-                                follow_events.append(event)
-                                logger.debug(f"Collected follow event from {event.get('pubkey', 'unknown')[:8]}...")
-                        
-                        elif data[0] == "EOSE" and data[1] == subscription_id:
-                            logger.debug(f"Received EOSE for {subscription_id}")
-                            break
-                            
-                    except asyncio.TimeoutError:
-                        continue
-                    except json.JSONDecodeError as e:
-                        logger.warning(f"Failed to parse message from {relay_url}: {e}")
-                        continue
-                
-                # Send CLOSE message
-                close_msg = ["CLOSE", subscription_id]
-                await websocket.send(json.dumps(close_msg))
-                
-        except Exception as e:
-            logger.error(f"Error fetching follow lists from {relay_url}: {e}")
-        
-        logger.info(f"Collected {len(follow_events)} follow events from {relay_url}")
+                ssl_context=self._ssl_context,
+                open_timeout=float(self.connection_timeout),
+                close_timeout=self.close_timeout,
+            )
+            if connect_kwargs is None:
+                return []
+
+            async with websockets.connect(relay_url, **connect_kwargs) as websocket:
+                follow_events = await self._fetch_discovery_events_on_socket(
+                    websocket, relay_url
+                )
+        except Exception as exc:
+            logger.debug("Error fetching discovery events from %s: %s", relay_url, exc)
+
+        logger.debug("Collected %d events from %s", len(follow_events), relay_url)
         return follow_events
 
-    async def fetch_events_from_relays(self, relay_urls: List[str]) -> Dict[str, List[Dict]]:
+    async def fetch_events_from_relays(
+        self, relay_urls: List[str]
+    ) -> Dict[str, List[Dict]]:
         """Fetch events from multiple relays concurrently and return a dict of relay_url -> events"""
         if not relay_urls:
             return {}
-        
-        logger.info(f"Fetching events from {len(relay_urls)} relays concurrently")
-        
-        # Create tasks for concurrent event fetching
-        tasks = []
-        for relay_url in relay_urls:
-            task = asyncio.create_task(self.fetch_events(relay_url))
-            tasks.append((relay_url, task))
-        
-        # Wait for all tasks to complete
-        results = {}
-        for relay_url, task in tasks:
-            try:
-                events = await task
-                results[relay_url] = events
-                logger.info(f"✓ Fetched {len(events)} events from {relay_url}")
-            except Exception as e:
-                logger.error(f"Error fetching events from relay {relay_url}: {e}")
-                results[relay_url] = []
-        
+
+        logger.info("Fetching events from %d relays concurrently", len(relay_urls))
+        sem = asyncio.Semaphore(self.fetch_concurrency)
+
+        async def _bounded_fetch(url: str) -> Tuple[str, List[Dict]]:
+            async with sem:
+                return url, await self.fetch_events(url)
+
+        pairs = await asyncio.gather(*(_bounded_fetch(u) for u in relay_urls))
+        results = dict(pairs)
         total_events = sum(len(events) for events in results.values())
-        logger.info(f"Batch fetch completed: {total_events} total events from {len(relay_urls)} relays")
-        
+        logger.info(
+            "Batch fetch completed: %d total events from %d relays",
+            total_events,
+            len(relay_urls),
+        )
         return results
 
-    
     def extract_relays_from_events(self, events: List[Dict]) -> Set[str]:
-        """Extract relay URLs from follow list events"""
-        relay_urls = set()
-        
+        """Extract normalized relay URLs from follow list and relay list events."""
+        relay_urls: Set[str] = set()
+        validate_and_norm = self._validate_and_normalize_cached
+        events_count = 0
+
         for event in events:
-            self.stats.events_processed += 1
-            
-            # Process tags to find relay information
-            tags = event.get('tags', [])
-            
+            events_count += 1
+            tags = event.get("tags")
+            if not tags:
+                continue
+
             for tag in tags:
-                if not isinstance(tag, list) or len(tag) < 2:
+                if not isinstance(tag, list):
                     continue
-                
-                # Look for 'r' tags (relay tags)
-                if tag[0] == 'r' and len(tag) >= 2:
-                    potential_relay = tag[1]
-                    if self.is_valid_relay_url(potential_relay):
-                        normalized_url = self.normalize_relay_url(potential_relay)
-                        relay_urls.add(normalized_url)
-                
-                # Also check 'p' tags for potential relay info in some implementations
-                elif tag[0] == 'p' and len(tag) >= 3:
-                    # Some implementations put relay info in the 3rd element of p tags
-                    if len(tag) > 2 and self.is_valid_relay_url(tag[2]):
-                        normalized_url = self.normalize_relay_url(tag[2])
-                        relay_urls.add(normalized_url)
-        
+                tag_len = len(tag)
+                if tag_len < 2:
+                    continue
+
+                tag_key = tag[0]
+                if tag_key == "r":
+                    normalized = validate_and_norm(tag[1])
+                    if normalized:
+                        relay_urls.add(normalized)
+                elif tag_key == "p" and tag_len >= 3:
+                    normalized = validate_and_norm(tag[2])
+                    if normalized:
+                        relay_urls.add(normalized)
+
+        self.stats.events_processed += events_count
         return relay_urls
-    
+
+    def _enqueue_initial_relay(self) -> None:
+        normalized = self.normalize_relay_url(self.initial_relay) or self.initial_relay
+        if normalized not in self.to_visit_set:
+            self.to_visit.append((normalized, 0))
+            self.to_visit_set.add(normalized)
+
     async def load_existing_results(self) -> bool:
-        """Load existing results and verify that functioning relays still work"""
-        import os
-        
+        """Load existing results, normalizing and deduplicating relay URLs."""
         if not os.path.exists(self.output_file):
-            logger.info(f"No existing results file found at {self.output_file}, starting fresh")
-            # Initialize with just the initial relay
-            self.to_visit.append((self.initial_relay, 0))
-            self.to_visit_set.add(self.initial_relay)
+            logger.info(
+                "No existing results file found at %s, starting fresh",
+                self.output_file,
+            )
+            self._enqueue_initial_relay()
             return False
-        
+
         try:
-            logger.info(f"Loading existing results from {self.output_file}")
-            with open(self.output_file, 'r') as f:
+            logger.info("Loading existing results from %s", self.output_file)
+            with open(self.output_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            
-            existing_relays = data.get('functioning_relays', [])
-            logger.info(f"Found {len(existing_relays)} existing functioning relays to verify")
-            
+
+            existing_relays = data.get("functioning_relays", [])
+            logger.info(
+                "Found %d existing functioning relays to verify",
+                len(existing_relays),
+            )
+
             if not existing_relays:
                 logger.info("No existing relays found, starting fresh")
-                self.to_visit.append((self.initial_relay, 0))
-                self.to_visit_set.add(self.initial_relay)
+                self._enqueue_initial_relay()
                 return False
-            else:
-                logger.info("Existing relays found, building on the previous results")
-                self.to_visit.extend([(existing_relay, 0) for existing_relay in existing_relays])
-                self.to_visit_set.update(existing_relays)
-                
-        except Exception as e:
-            logger.error(f"Error loading existing results: {e}")
+
+            added = 0
+            collapsed = 0
+            for raw_relay in existing_relays:
+                if not isinstance(raw_relay, str):
+                    continue
+                normalized = self.normalize_relay_url(raw_relay)
+                if not normalized:
+                    cleaned = raw_relay.strip()
+                    if self.is_valid_relay_url(cleaned):
+                        normalized = cleaned
+                    else:
+                        continue
+                if normalized in self.to_visit_set:
+                    collapsed += 1
+                    continue
+                self.to_visit.append((normalized, 0))
+                self.to_visit_set.add(normalized)
+                self._existing_relays.add(normalized)
+                added += 1
+
+            if collapsed > 0:
+                logger.info(
+                    "Collapsed %d duplicate/non-canonical existing relay URLs",
+                    collapsed,
+                )
+
+            if added == 0:
+                self._enqueue_initial_relay()
+                return False
+
+            return True
+
+        except Exception as exc:
+            logger.error("Error loading existing results: %s", exc)
             logger.info("Starting fresh due to error")
-            self.to_visit.append((self.initial_relay, 0))
-            self.to_visit_set.add(self.initial_relay)
+            self._enqueue_initial_relay()
             return False
-    
+
+    async def _probe_and_fetch_relay(
+        self,
+        relay_url: str,
+        should_fetch: bool,
+        fetch_only: bool,
+        fetch_sem: asyncio.Semaphore,
+        kind3_sem: asyncio.Semaphore,
+    ) -> Tuple[bool, List[Dict], bool]:
+        """Connect once to ``relay_url``, probe, optionally check BitChat, and fetch events.
+
+        Returns ``(is_functioning, events, is_bitchat)``.
+        """
+        connect_kwargs = await self._dns_resolver.prepare_connect_kwargs(
+            relay_url,
+            ssl_context=self._ssl_context,
+            open_timeout=float(self.connection_timeout),
+            close_timeout=self.close_timeout,
+        )
+        if connect_kwargs is None:
+            return (fetch_only, [], False)
+
+        is_functioning = fetch_only
+        is_bitchat = False
+        events: List[Dict] = []
+
+        try:
+            async with websockets.connect(relay_url, **connect_kwargs) as websocket:
+                socket_authed = False
+
+                if not fetch_only:
+                    is_functioning, socket_authed = await self._probe_on_socket(
+                        websocket, relay_url
+                    )
+                    if not is_functioning:
+                        return False, [], False
+
+                if self.check_bitchat and relay_url not in self._bitchat_checked:
+                    self._bitchat_checked.add(relay_url)
+                    try:
+                        is_bitchat, _ = await verify_bitchat_on_websocket(
+                            websocket,
+                            relay_url,
+                            self._signer,
+                            timeout=self.bitchat_timeout,
+                            authenticated=socket_authed,
+                        )
+                    except Exception as exc:
+                        logger.debug(
+                            "BitChat verification failed on %s: %s", relay_url, exc
+                        )
+                        is_bitchat = False
+
+                if should_fetch:
+                    async with fetch_sem:
+                        try:
+                            events = await self._fetch_discovery_events_on_socket(
+                                websocket, relay_url, kind3_sem=kind3_sem
+                            )
+                        except websockets.exceptions.ConnectionClosed:
+                            # Some relays close after CLOSE/BitChat check; fall back once.
+                            events = await self.fetch_events(relay_url)
+                        except Exception as exc:
+                            logger.debug(
+                                "Error fetching events on reused socket for %s: %s",
+                                relay_url,
+                                exc,
+                            )
+
+            return is_functioning, events, is_bitchat
+
+        except Exception as exc:
+            logger.debug("Failed processing relay %s: %s", relay_url, exc)
+            return (fetch_only, [], is_bitchat)
+
     async def discover_relays(self) -> Set[str]:
-        """Main discovery method using breadth-first search with concurrent processing"""
-        # First, try to load existing results and verify them
-        logger.info("Checking for existing results to build upon...")
-        await self.load_existing_results()
-        
-        logger.info(f"Starting relay discovery with batch size {self.batch_size}")
-        logger.info(f"Maximum depth: {self.max_depth}")
-        
-        while self.to_visit:
-            # Collect a batch of relays to process
-            current_batch = []
-            batch_depth_map = {}
-            
-            # Get up to batch_size relays from the queue
-            for _ in range(min(self.batch_size, len(self.to_visit))):
-                if not self.to_visit:
-                    break
-                    
-                current_relay, depth = self.to_visit.popleft()
-                self.to_visit_set.remove(current_relay)
-                
-                # Skip if already visited
-                if current_relay in self.visited_relays:
-                    continue
-                    
-                # Skip if depth exceeds maximum
+        """Main discovery method using continuous async worker-pool BFS."""
+        loop = asyncio.get_running_loop()
+        with dns_executor_scope(
+            loop, max_workers=max(128, self.dns_concurrency * 4)
+        ):
+            logger.info("Checking for existing results to build upon...")
+            await self.load_existing_results()
+
+            logger.info(
+                "Starting relay discovery (concurrency=%d, fetch_concurrency=%d, "
+                "dns_concurrency=%d, max_depth=%d, check_bitchat=%s)",
+                self.batch_size,
+                self.fetch_concurrency,
+                self.dns_concurrency,
+                self.max_depth,
+                self.check_bitchat,
+            )
+
+            # Priority queue ordered by (depth, seq) to preserve BFS depth order
+            # while eliminating lockstep batch barriers.
+            pending_heap: List[Tuple[int, int, str, bool]] = []
+            best_depth: Dict[str, int] = {}
+            queued_fetch: Set[str] = set()
+            seq = 0
+
+            while self.to_visit:
+                relay_url, depth = self.to_visit.popleft()
                 if depth > self.max_depth:
-                    logger.info(f"Reached maximum depth {self.max_depth}, stopping exploration")
                     continue
-                
-                current_batch.append(current_relay)
-                batch_depth_map[current_relay] = depth
-                self.visited_relays.add(current_relay)
-            
-            if not current_batch:
-                break
-            
-            logger.info(f"Processing batch of {len(current_batch)} relays")
-            
-            # Test all relays in the batch concurrently
-            test_results = await self.test_relays_connections(current_batch)
-            
-            # Collect functioning relays for event fetching
-            functioning_relays_batch = []
-            for relay_url, is_functioning in test_results.items():
-                if is_functioning:
-                    self.functioning_relays.add(relay_url)
-                    self.stats.functioning_relays += 1
-                    
-                    # Only add to event fetching if we haven't reached max depth
-                    depth = batch_depth_map[relay_url]
-                    if depth < self.max_depth:
-                        functioning_relays_batch.append(relay_url)
-            
-            # Fetch events from all functioning relays concurrently
-            if functioning_relays_batch:
-                events_results = await self.fetch_events_from_relays(functioning_relays_batch)
-                
-                # Process events and extract new relays
-                for relay_url, events in events_results.items():
-                    if events:
-                        depth = batch_depth_map[relay_url]
-                        new_relays = self.extract_relays_from_events(events)
-                        
-                        # Add new relays to visit queue for next depth level
-                        for new_relay_url in new_relays:
-                            if new_relay_url not in self.visited_relays and new_relay_url not in self.to_visit_set:
-                                self.to_visit.append((new_relay_url, depth + 1))
-                                self.to_visit_set.add(new_relay_url)
-                                self.stats.total_relays_found += 1
-                                logger.debug(f"Added {new_relay_url} to visit queue at depth {depth + 1}")
-            
-            # Save progress periodically
-            if len(self.visited_relays) % self.save_point == 0:
-                logger.info(f"Progress checkpoint: Saving results after processing {len(self.visited_relays)} relays")
-                self.save_results()
-            
-            # Print periodic statistics
-            if len(self.visited_relays) % 10 == 0:
-                self.stats.print_stats()
-        
-        logger.info("Discovery completed!")
-        return self.functioning_relays
-    
-    def save_results(self, output_file: str = None):
-        """Save discovery results to a JSON file"""
+                if relay_url not in best_depth or depth < best_depth[relay_url]:
+                    best_depth[relay_url] = depth
+                    heapq.heappush(pending_heap, (depth, seq, relay_url, False))
+                    seq += 1
+
+            self.to_visit_set = set(best_depth.keys())
+
+            if not pending_heap:
+                logger.info("Discovery completed (no relays queued)!")
+                return self.functioning_relays
+
+            fetch_sem = asyncio.Semaphore(self.fetch_concurrency)
+            kind3_sem = asyncio.Semaphore(
+                min(self.fetch_concurrency, DEFAULT_KIND3_FALLBACK_CONCURRENCY)
+            )
+            work_available = asyncio.Event()
+            work_available.set()
+            done_event = asyncio.Event()
+
+            active_workers = 0
+            processed_since_save = 0
+            last_save_time = time.monotonic()
+            last_progress_log = 0
+
+            def _maybe_checkpoint(force: bool = False) -> None:
+                nonlocal processed_since_save, last_save_time, last_progress_log
+                now = time.monotonic()
+                visited_count = len(self.visited_relays)
+                if force or (
+                    processed_since_save >= self.save_point
+                    and (now - last_save_time) >= self.save_interval
+                ):
+                    # Reflect remaining count for progress_info
+                    self._pending_count_snapshot = len(pending_heap) + active_workers
+                    logger.info(
+                        "Progress checkpoint: %d processed, %d functioning, ~%d queued",
+                        visited_count,
+                        len(self.functioning_relays),
+                        len(pending_heap),
+                    )
+                    self.save_results()
+                    processed_since_save = 0
+                    last_save_time = now
+                if visited_count - last_progress_log >= 250:
+                    last_progress_log = visited_count
+                    self.stats.print_stats()
+
+            async def worker() -> None:
+                nonlocal active_workers, seq, processed_since_save
+
+                while True:
+                    while not pending_heap:
+                        if active_workers == 0:
+                            done_event.set()
+                            work_available.set()
+                            return
+                        work_available.clear()
+                        await work_available.wait()
+                        if done_event.is_set():
+                            return
+
+                    depth, _, relay_url, fetch_only = heapq.heappop(pending_heap)
+
+                    if depth > self.max_depth:
+                        continue
+
+                    # Effective depth may have improved while sitting in heap
+                    effective_depth = min(depth, best_depth.get(relay_url, depth))
+
+                    if fetch_only:
+                        if relay_url in self.fetched_relays:
+                            continue
+                        self.fetched_relays.add(relay_url)
+                        should_fetch = True
+                    else:
+                        if relay_url in self.visited_relays:
+                            continue
+                        self.visited_relays.add(relay_url)
+                        self.to_visit_set.discard(relay_url)
+                        should_fetch = effective_depth < self.max_depth
+                        if should_fetch:
+                            self.fetched_relays.add(relay_url)
+
+                    active_workers += 1
+                    try:
+                        is_ok, events, is_bitchat = await self._probe_and_fetch_relay(
+                            relay_url,
+                            should_fetch=should_fetch,
+                            fetch_only=fetch_only,
+                            fetch_sem=fetch_sem,
+                            kind3_sem=kind3_sem,
+                        )
+
+                        if not fetch_only:
+                            processed_since_save += 1
+                            if is_ok:
+                                self.functioning_relays.add(relay_url)
+                                self.stats.functioning_relays = len(
+                                    self.functioning_relays
+                                )
+                                if relay_url in self._existing_relays:
+                                    self.stats.existing_relays_verified += 1
+                                if is_bitchat:
+                                    self.bitchat_relays.add(relay_url)
+                                    self.stats.bitchat_relays = len(self.bitchat_relays)
+                            else:
+                                if relay_url in self._existing_relays:
+                                    self.stats.existing_relays_failed += 1
+
+                        if events:
+                            new_relays = self.extract_relays_from_events(events)
+                            child_depth = effective_depth + 1
+                            if child_depth <= self.max_depth:
+                                added_any = False
+                                for new_url in new_relays:
+                                    if not new_url:
+                                        continue
+                                    prev_depth = best_depth.get(new_url)
+                                    if prev_depth is None:
+                                        best_depth[new_url] = child_depth
+                                        self.to_visit_set.add(new_url)
+                                        self.stats.total_relays_found += 1
+                                        heapq.heappush(
+                                            pending_heap,
+                                            (child_depth, seq, new_url, False),
+                                        )
+                                        seq += 1
+                                        added_any = True
+                                    elif child_depth < prev_depth:
+                                        best_depth[new_url] = child_depth
+                                        # If already verified at max_depth without fetching,
+                                        # schedule a fetch-only pass at the shallower depth.
+                                        if (
+                                            new_url in self.functioning_relays
+                                            and child_depth < self.max_depth
+                                            and new_url not in self.fetched_relays
+                                            and new_url not in queued_fetch
+                                        ):
+                                            queued_fetch.add(new_url)
+                                            heapq.heappush(
+                                                pending_heap,
+                                                (child_depth, seq, new_url, True),
+                                            )
+                                            seq += 1
+                                            added_any = True
+                                if added_any:
+                                    work_available.set()
+
+                        _maybe_checkpoint()
+
+                    except Exception as exc:
+                        logger.debug("Worker error on %s: %s", relay_url, exc)
+                    finally:
+                        active_workers -= 1
+                        if not pending_heap and active_workers == 0:
+                            done_event.set()
+                            work_available.set()
+
+            workers = [asyncio.create_task(worker()) for _ in range(self.batch_size)]
+            await asyncio.gather(*workers)
+
+            self._pending_count_snapshot = 0
+            self.to_visit_set.clear()
+            logger.info("Discovery completed!")
+            return self.functioning_relays
+
+    def save_results(self, output_file: Optional[str] = None):
+        """Save discovery results atomically to a JSON file."""
         if output_file is None:
             output_file = self.output_file
-            
+
+        relays_remaining = getattr(self, "_pending_count_snapshot", len(self.to_visit))
+
         results = {
             "discovery_settings": {
                 "initial_relay": self.initial_relay,
                 "max_depth": self.max_depth,
                 "connection_timeout": self.connection_timeout,
                 "save_point": self.save_point,
-                "batch_size": self.batch_size
+                "batch_size": self.batch_size,
             },
             "progress_info": {
                 "relays_processed": len(self.visited_relays),
-                "relays_remaining": len(self.to_visit),
-                "discovery_complete": len(self.to_visit) == 0,
-                "last_saved": time.time()
+                "relays_remaining": relays_remaining,
+                "discovery_complete": relays_remaining == 0,
+                "last_saved": time.time(),
             },
             "statistics": {
                 "total_relays_found": self.stats.total_relays_found,
@@ -629,113 +1010,193 @@ class NostrRelayDiscovery:
                 "events_processed": self.stats.events_processed,
                 "existing_relays_verified": self.stats.existing_relays_verified,
                 "existing_relays_failed": self.stats.existing_relays_failed,
-                "discovery_duration": time.time() - self.stats.start_time
+                "discovery_duration": time.time() - self.stats.start_time,
             },
-            "functioning_relays": list(self.functioning_relays)
+            "functioning_relays": sorted(self.functioning_relays),
         }
-        
-        with open(output_file, 'w') as f:
+
+        tmp_file = f"{output_file}.tmp.{os.getpid()}"
+        with open(tmp_file, "w", encoding="utf-8") as f:
             json.dump(results, f, indent=2)
-        
-        logger.info(f"Results saved to {output_file}")
+        os.replace(tmp_file, output_file)
+
+        logger.info("Results saved to %s", output_file)
+
+    def save_bitchat_results(self, output_file: Optional[str] = None):
+        """Save verified BitChat-compatible relay URLs (one per line)."""
+        target = output_file or self.bitchat_output_file
+        if not target:
+            return
+        tmp_file = f"{target}.tmp.{os.getpid()}"
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            for relay in sorted(self.bitchat_relays):
+                f.write(f"{relay}\n")
+        os.replace(tmp_file, target)
+        logger.info(
+            "Saved %d BitChat-compatible relays to %s",
+            len(self.bitchat_relays),
+            target,
+        )
 
 
 async def main():
     """Main function"""
-    parser = argparse.ArgumentParser(description="Discover Nostr relays using breadth-first search")
+    parser = argparse.ArgumentParser(
+        description="Discover Nostr relays using breadth-first search"
+    )
     parser.add_argument(
         "initial_relay",
-        help="Initial relay URL to start discovery from (e.g., wss://relay.damus.io)"
+        help="Initial relay URL to start discovery from (e.g., wss://relay.damus.io)",
     )
     parser.add_argument(
         "--max-depth",
         type=int,
         default=3,
-        help="Maximum depth for breadth-first search (default: 3)"
+        help="Maximum depth for breadth-first search (default: 3)",
     )
     parser.add_argument(
         "--timeout",
         type=int,
         default=5,
-        help="Connection timeout in seconds (default: 5)"
+        help="Connection timeout in seconds (default: 5)",
     )
     parser.add_argument(
         "--output",
         default="relay_discovery_results.json",
-        help="Output file for results (default: relay_discovery_results.json)"
+        help="Output file for results (default: relay_discovery_results.json)",
     )
     parser.add_argument(
         "--save-point",
         type=int,
         default=SAVE_POINT,
-        help=f"Save progress every N relays processed (default: {SAVE_POINT})"
+        help=f"Save progress every N relays processed (default: {SAVE_POINT})",
     )
     parser.add_argument(
         "--batch-size",
+        "--concurrency",
+        dest="batch_size",
         type=int,
-        default=10,
-        help="Number of relays to process concurrently (default: 10)"
+        default=DEFAULT_CONCURRENCY,
+        help=f"Maximum concurrent relay workers (default: {DEFAULT_CONCURRENCY})",
+    )
+    parser.add_argument(
+        "--fetch-concurrency",
+        type=int,
+        default=None,
+        help=(
+            "Maximum concurrent event-fetching downloads "
+            f"(default: min(concurrency, {DEFAULT_FETCH_CONCURRENCY}))"
+        ),
+    )
+    parser.add_argument(
+        "--dns-concurrency",
+        type=int,
+        default=DEFAULT_DNS_CONCURRENCY,
+        help=f"Maximum concurrent DNS queries (default: {DEFAULT_DNS_CONCURRENCY})",
+    )
+    parser.add_argument(
+        "--fetch-timeout",
+        type=float,
+        default=DEFAULT_FETCH_TIMEOUT,
+        help=f"Maximum seconds per relay event fetch (default: {DEFAULT_FETCH_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=DEFAULT_IDLE_TIMEOUT,
+        help=f"Idle seconds before ending event fetch (default: {DEFAULT_IDLE_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--bitchat-output",
+        default=None,
+        help=(
+            "Optional output path for BitChat-compatible (kind 20000 read+write) "
+            "relays verified on the same WebSocket connection during discovery"
+        ),
+    )
+    parser.add_argument(
+        "--bitchat-timeout",
+        type=float,
+        default=DEFAULT_BITCHAT_TIMEOUT,
+        help=(
+            "Timeout in seconds for inline BitChat kind 20000 verification "
+            f"(default: {DEFAULT_BITCHAT_TIMEOUT})"
+        ),
+    )
+    parser.add_argument(
+        "--legacy-fetch",
+        action="store_true",
+        help="Query kinds [3, 10002] together instead of NIP-65 (kind 10002) first",
     )
     parser.add_argument(
         "--private-key",
-        default=os.environ.get("NOSTR_PRIVATE_KEY"),
+        default=os.environ.get("NOSTR_PRIVATE_KEY")
+        or os.environ.get("NOSTR_SECRET_KEY"),
         help=(
-            "64-character hex Nostr private key for NIP-42 authentication "
-            "(default: NOSTR_PRIVATE_KEY or an ephemeral key)"
+            "64-character hex or nsec Nostr private key for NIP-42 authentication "
+            "(default: NOSTR_PRIVATE_KEY / NOSTR_SECRET_KEY or an ephemeral key)"
         ),
     )
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="Enable verbose logging"
+        help="Enable verbose logging",
     )
-    
+
     args = parser.parse_args()
-    
+
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
-    
-    # Validate initial relay URL
+
     discovery = NostrRelayDiscovery(
-        args.initial_relay, 
-        args.max_depth, 
-        args.timeout, 
+        args.initial_relay,
+        args.max_depth,
+        args.timeout,
         args.output,
         args.save_point,
         args.batch_size,
         args.private_key,
+        fetch_concurrency=args.fetch_concurrency,
+        dns_concurrency=args.dns_concurrency,
+        fetch_timeout=args.fetch_timeout,
+        idle_timeout=args.idle_timeout,
+        bitchat_output_file=args.bitchat_output,
+        bitchat_timeout=args.bitchat_timeout,
+        prefer_nip65=not args.legacy_fetch,
     )
     if not discovery.is_valid_relay_url(args.initial_relay):
         print(f"Error: Invalid relay URL: {args.initial_relay}")
         print("Relay URL should start with ws:// or wss://")
         return 1
-    
+
     try:
-        # Run discovery
         functioning_relays = await discovery.discover_relays()
-        
-        # Print final results
+
         print("\n=== DISCOVERY COMPLETED ===")
         discovery.stats.print_stats()
-        
+
         print(f"\n=== FUNCTIONING RELAYS ({len(functioning_relays)}) ===")
         for relay in sorted(functioning_relays):
             print(f"  {relay}")
-        
-        # Save results
+
         discovery.save_results()
-        
+        if discovery.bitchat_output_file:
+            discovery.save_bitchat_results()
+
         return 0
-        
+
     except KeyboardInterrupt:
         print("\nDiscovery interrupted by user")
         discovery.save_results()
+        if discovery.bitchat_output_file:
+            discovery.save_bitchat_results()
         return 1
-    except Exception as e:
-        logger.error(f"Discovery failed: {e}")
+    except Exception as exc:
+        logger.error("Discovery failed: %s", exc)
         return 1
 
 
 if __name__ == "__main__":
     import sys
+
     sys.exit(asyncio.run(main()))

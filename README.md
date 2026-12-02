@@ -20,8 +20,8 @@ The result is a small, scriptable pipeline:
 
 | Stage | Tool | Result |
 | --- | --- | --- |
-| Discover | `nostr_relay_discovery.py` | Functioning relays in `relay_discovery_results.json` |
-| Filter | `filter_bitchat_relays.sh` | Relays that can read and write kind `20000` events |
+| Discover | `nostr_relay_discovery.py` | Functioning relays in `relay_discovery_results.json` (and optional inline BitChat list via `--bitchat-output`) |
+| Filter | `filter_bitchat_relays.py` / `filter_bitchat_relays.sh` | Relays that can read and write kind `20000` events |
 | Locate | `relays_geo_lookup.py` | Coordinates in `nostr_relays.csv` |
 
 ## Quick start
@@ -38,6 +38,13 @@ Discover relays from a seed:
 python3 nostr_relay_discovery.py wss://relay.damus.io
 ```
 
+Discover relays and verify BitChat compatibility in a single pass (reusing the open WebSocket connections):
+
+```bash
+python3 nostr_relay_discovery.py wss://relay.damus.io --bitchat-output bitchat_relays.txt
+sed 's|^wss://||' bitchat_relays.txt | python3 relays_geo_lookup.py nostr_relays.csv
+```
+
 Geolocate every functioning relay:
 
 ```bash
@@ -45,8 +52,7 @@ jq -r '.functioning_relays[]' relay_discovery_results.json \
   | python3 relays_geo_lookup.py nostr_relays.csv
 ```
 
-To keep only BitChat-compatible relays, install
-[`nak`](https://github.com/fiatjaf/nak) and insert the filter:
+Or run the standalone async BitChat filter as a Unix pipe (no external `nak` binary required):
 
 ```bash
 jq -r '.functioning_relays[]' relay_discovery_results.json \
@@ -54,26 +60,30 @@ jq -r '.functioning_relays[]' relay_discovery_results.json \
   | python3 relays_geo_lookup.py nostr_relays.csv
 ```
 
-The filter performs both a read and a test write, responding to NIP-42
-authentication challenges when required. It generates an ephemeral signing key
-by default. To test membership-restricted relays, provide an authorized key via
-`NOSTR_SECRET_KEY`.
+The filter performs both a read and a test write over a single pipelined
+WebSocket connection per relay, responding to NIP-42 authentication challenges
+when required. It generates an ephemeral signing key by default. To test
+membership-restricted relays, provide an authorized key (64-char hex or `nsec`)
+via `NOSTR_SECRET_KEY`.
 
 ## How discovery works
 
-Discovery performs a breadth-first search through follow lists (kind `3`) and
-relay lists (kind `10002`). Each candidate is tested over WebSocket with a Nostr
-`REQ`; progress is saved periodically so longer runs remain useful.
+Discovery performs an asynchronous worker-pool breadth-first search through
+NIP-65 relay lists (kind `10002`, falling back to kind `3` follow lists when a
+relay has few relay-list events). Each candidate is verified and crawled over a
+single reused WebSocket connection with IPv4-first DNS caching and shared TLS
+contexts; progress is saved periodically so longer runs remain useful.
 
 NIP-42 authentication is supported with an ephemeral key by default. For
-membership-restricted relays, provide an authorized 64-character hex key:
+membership-restricted relays, provide an authorized 64-character hex (or `nsec`) key:
 
 ```bash
 NOSTR_PRIVATE_KEY=<hex-secret> python3 nostr_relay_discovery.py <seed-relay>
 ```
 
-Use `--max-depth`, `--batch-size`, and `--timeout` to tune the crawl. Run either
-Python script with `--help` for the full command reference.
+Use `--max-depth`, `--concurrency` (or `--batch-size`), `--fetch-concurrency`,
+`--timeout`, and `--bitchat-output` to tune the crawl. Run any Python script
+with `--help` for the full command reference.
 
 ## Live snapshots
 

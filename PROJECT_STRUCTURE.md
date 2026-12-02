@@ -3,8 +3,10 @@
 This project is organized as follows:
 
 ## Core Files
-- `nostr_relay_discovery.py` - Python script for discovering functioning Nostr relays
-- `filter_bitchat_relays.sh` - Shell script to filter relays for BitChat capability
+- `nostr_net.py` - Shared async DNS, TLS, NIP-01/NIP-42 signing, and BitChat WebSocket verification utilities
+- `nostr_relay_discovery.py` - Async worker-pool Python script for discovering functioning Nostr relays (with optional inline BitChat verification)
+- `filter_bitchat_relays.py` - High-concurrency async Python script to filter relays for BitChat (kind 20000 read+write) capability
+- `filter_bitchat_relays.sh` - Shell wrapper invoking `filter_bitchat_relays.py` with legacy stdin/stdout and env-var compatibility
 - `relays_geo_lookup.py` - Python script to geolocate relay servers
 - `nostr_relays.csv` - Geolocated BitChat-compatible relays
 - `relay_discovery_results.json` - Full functioning relay discovery output
