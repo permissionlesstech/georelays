@@ -29,28 +29,21 @@ jobs:
         python -m pip install --upgrade pip
         pip install -r requirements.txt
     
-    - name: Install required dependencies
-      run: |
-        sudo apt-get update && sudo apt-get install -y jq dnsutils gzip
-        wget https://github.com/fiatjaf/nak/releases/download/v0.15.3/nak-v0.15.3-linux-amd64
-        sudo mv nak-v0.15.3-linux-amd64 /usr/local/bin/nak
-        sudo chmod +x /usr/local/bin/nak
-        echo "Verifying nak installation:"
-        nak --version
-        which nak
-    
     - name: Make scripts executable
       run: |
-        chmod +x filter_bitchat_relays.sh
+        chmod +x filter_bitchat_relays.py
         chmod +x relays_geo_lookup.py
     
-    - name: Update relay discovery results
+    - name: Discover relays and verify BitChat compatibility
       run: |
-        python3 nostr_relay_discovery.py wss://relay.damus.io --output relay_discovery_results.json --batch-size 20
+        python3 nostr_relay_discovery.py wss://relay.damus.io \
+          --output relay_discovery_results.json \
+          --bitchat-output bitchat_relays.txt
     
     - name: Update relay geolocation data
       run: |
-        cat relay_discovery_results.json | jq .functioning_relays[] | ./filter_bitchat_relays.sh | sed 's|^wss://||' | python3 relays_geo_lookup.py nostr_relays.csv
+        sed 's|^wss://||' bitchat_relays.txt | python3 relays_geo_lookup.py nostr_relays.csv
+        rm -f bitchat_relays.txt
     
     - name: Check for changes
       id: git-check
