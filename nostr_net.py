@@ -23,7 +23,8 @@ import ssl
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+import unicodedata
+from urllib.parse import urlparse, urlsplit
 
 from embit import bech32, ec
 
@@ -40,6 +41,160 @@ except Exception:  # pragma: no cover - older websockets fallback
     _ws_parse_uri = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+UNROUTABLE_HOSTNAME_SUFFIXES = (
+    ".onion",
+    ".i2p",
+    ".local",
+    ".localhost",
+    ".internal",
+    ".lan",
+    ".home",
+    ".arpa",
+    ".example",
+    ".invalid",
+    ".test",
+)
+_DNS_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
+
+
+def has_disallowed_control_chars(value: str) -> bool:
+    """Return True if ``value`` contains any Unicode Cc/Cf control characters."""
+    return any(unicodedata.category(ch) in {"Cc", "Cf"} for ch in value)
+
+
+def sanitize_log_text(value: Any, max_len: int = 200) -> str:
+    """Strip control/ANSI characters from untrusted relay strings before logging."""
+    text = str(value)
+    cleaned = "".join(
+        " " if unicodedata.category(ch) in {"Cc", "Cf"} else ch for ch in text
+    )
+    if len(cleaned) > max_len:
+        return cleaned[:max_len] + "..."
+    return cleaned
+
+
+def is_valid_public_dns_hostname(host: str) -> bool:
+    """Validate a public RFC 1123 DNS hostname (matching BitChat iOS rules).
+
+    Rejects raw IPv4/IPv6 literals, single-label hosts, local/Tor/reserved
+    TLDs, leading/trailing hyphens, labels >63 chars, hostnames >253 chars,
+    and any non-ASCII or control characters.
+    """
+    if not host or not isinstance(host, str):
+        return False
+    host = host.lower()
+    if len(host) > 253 or not host.isascii() or host.endswith("."):
+        return False
+    if has_disallowed_control_chars(host):
+        return False
+    if host == "localhost" or host.endswith(UNROUTABLE_HOSTNAME_SUFFIXES):
+        return False
+    if _is_ip_literal(host):
+        return False
+
+    labels = host.split(".")
+    if len(labels) < 2:
+        return False
+    if all(label.isdigit() for label in labels):
+        return False
+
+    for label in labels:
+        if not (1 <= len(label) <= 63):
+            return False
+        if label[0] == "-" or label[-1] == "-":
+            return False
+        if any(ch not in _DNS_LABEL_CHARS for ch in label):
+            return False
+    return True
+
+
+def normalize_strict_relay_url(
+    raw_url: str,
+    *,
+    allow_private: bool = False,
+    allow_schemeless: bool = False,
+) -> str:
+    """Validate and canonicalize a relay URL against the strict GeoRelays/BitChat contract.
+
+    By default (``allow_private=False``):
+    - Requires ``wss://`` scheme (or bare hostname when ``allow_schemeless=True``)
+    - Rejects control chars, whitespace, quotes, userinfo (``@``), non-root
+      paths, queries (``?``), and fragments (``#``)
+    - Requires a public RFC 1123 DNS hostname (rejects raw IP literals and
+      unroutable suffixes)
+    - Validates port bounds ``1..65535`` and strips the default port (``:443``)
+
+    Returns the canonical ``wss://host[:port]`` URL (or ``ws://...`` when
+    ``allow_private=True``), or ``""`` if invalid.
+    """
+    if not raw_url or not isinstance(raw_url, str):
+        return ""
+
+    cleaned = raw_url.strip(" \t\r\n")
+    if not cleaned or not cleaned.isascii() or has_disallowed_control_chars(cleaned):
+        return ""
+    if any(ch in cleaned for ch in (" ", "\t", "\r", "\n", '"', "'", "?", "#", "@", "\\", "`", "<", ">")):
+        return ""
+
+    if "://" in cleaned:
+        candidate = cleaned
+    elif allow_schemeless:
+        candidate = f"wss://{cleaned}"
+    else:
+        return ""
+
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return ""
+
+    scheme = parsed.scheme.lower()
+    allowed_schemes = ("wss", "ws") if allow_private else ("wss",)
+    if scheme not in allowed_schemes:
+        return ""
+
+    if parsed.username is not None or parsed.password is not None:
+        return ""
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return ""
+
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return ""
+
+    if allow_private:
+        if not (
+            is_valid_public_dns_hostname(host)
+            or _is_ip_literal(host)
+            or host == "localhost"
+        ):
+            return ""
+    else:
+        if not is_valid_public_dns_hostname(host):
+            return ""
+
+    if port is not None and not (1 <= port <= 65535):
+        return ""
+
+    default_port = 443 if scheme == "wss" else 80
+    host_fmt = f"[{host}]" if ":" in host else host
+    if port is None or port == default_port:
+        return f"{scheme}://{host_fmt}"
+    return f"{scheme}://{host_fmt}:{port}"
+
+
+def is_global_ip(ip_str: str) -> bool:
+    """Return True if ``ip_str`` is a globally routable public IP address."""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    # Explicitly reject IPv4-mapped IPv6 addresses pointing to non-global IPv4
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped.is_global
+    return ip.is_global
 
 
 def compact_json(payload: Any) -> str:
@@ -61,11 +216,14 @@ def clean_relay_input_line(line: str) -> str:
 
 def canonical_relay_key(url: str) -> Tuple[str, str, int, str]:
     """Return a canonical (scheme, host, port, path) tuple for deduplicating probes."""
-    parsed = urlparse(url.strip())
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    default_port = 443 if scheme == "wss" else 80
-    port = parsed.port or default_port
+    try:
+        parsed = urlparse(url.strip())
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        default_port = 443 if scheme == "wss" else 80
+        port = parsed.port or default_port
+    except ValueError:
+        return ("", "", 0, "")
     path = parsed.path.rstrip("/")
     return (scheme, host, port, path)
 
@@ -329,15 +487,22 @@ class AsyncDNSResolver:
         ipv4_timeout: float = 2.0,
         ipv6_timeout: float = 1.2,
         retries: int = 1,
+        allow_private_ips: bool = False,
     ):
         self.dns_concurrency = max(1, int(dns_concurrency))
         self.ipv4_timeout = float(ipv4_timeout)
         self.ipv6_timeout = float(ipv6_timeout)
         self.retries = max(0, int(retries))
+        self.allow_private_ips = bool(allow_private_ips)
         self._sem: Optional[asyncio.Semaphore] = None
         self._sem_loop: Optional[asyncio.AbstractEventLoop] = None
         self._cache: Dict[Tuple[str, int], List[str]] = {}
         self._inflight: Dict[Tuple[str, int], asyncio.Future] = {}
+
+    def _is_allowed_ip(self, ip_str: str) -> bool:
+        if self.allow_private_ips:
+            return True
+        return is_global_ip(ip_str)
 
     def _get_semaphore(self) -> asyncio.Semaphore:
         loop = asyncio.get_running_loop()
@@ -347,12 +512,12 @@ class AsyncDNSResolver:
         return self._sem
 
     async def resolve(self, host: str, port: int) -> List[str]:
-        """Resolve ``(host, port)`` to a deduplicated list of IP strings."""
+        """Resolve ``(host, port)`` to a deduplicated list of allowed IP strings."""
         host = host.strip().lower()
         if not host:
             return []
         if _is_ip_literal(host):
-            return [host]
+            return [host] if self._is_allowed_ip(host) else []
 
         key = (host, int(port))
         cached = self._cache.get(key)
@@ -387,7 +552,18 @@ class AsyncDNSResolver:
                             ),
                             timeout=step_timeout,
                         )
-                        ips = list(dict.fromkeys(info[4][0] for info in infos))
+                        raw_ips = list(dict.fromkeys(info[4][0] for info in infos))
+                        if raw_ips and any(
+                            not self._is_allowed_ip(ip) for ip in raw_ips
+                        ):
+                            logger.debug(
+                                "Blocked host %s due to non-global resolved IP(s)",
+                                sanitize_log_text(host),
+                            )
+                            ips = []
+                            permanent_fail = True
+                        else:
+                            ips = raw_ips
                         break
                     except socket.gaierror as exc:
                         if exc.errno == socket.EAI_AGAIN and attempt < self.retries:
@@ -409,9 +585,20 @@ class AsyncDNSResolver:
                                     ),
                                     timeout=self.ipv6_timeout,
                                 )
-                                ips = list(
+                                raw_ips = list(
                                     dict.fromkeys(info[4][0] for info in infos)
                                 )
+                                if raw_ips and any(
+                                    not self._is_allowed_ip(ip) for ip in raw_ips
+                                ):
+                                    logger.debug(
+                                        "Blocked host %s due to non-global resolved IPv6",
+                                        sanitize_log_text(host),
+                                    )
+                                    ips = []
+                                    permanent_fail = True
+                                else:
+                                    ips = raw_ips
                             except Exception:
                                 permanent_fail = True
                         else:
@@ -443,9 +630,13 @@ class AsyncDNSResolver:
         compression: Optional[str] = "deflate",
     ) -> Optional[Dict[str, Any]]:
         """Resolve DNS and return kwargs for ``websockets.connect`` (or None on DNS fail)."""
-        parsed = urlparse(url)
+        try:
+            parsed = urlparse(url)
+            port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        except ValueError:
+            return None
         host = parsed.hostname
-        if not host:
+        if not host or not (1 <= port <= 65535):
             return None
 
         kwargs: Dict[str, Any] = {
@@ -460,10 +651,11 @@ class AsyncDNSResolver:
             kwargs["ssl"] = ssl_context
 
         if _has_proxy_for_url(url):
+            if not self.allow_private_ips and not is_valid_public_dns_hostname(host):
+                return None
             kwargs["happy_eyeballs_delay"] = 0.25
             return kwargs
 
-        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
         ips = await self.resolve(host, port)
         if not ips:
             return None
