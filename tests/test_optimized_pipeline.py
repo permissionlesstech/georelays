@@ -428,7 +428,7 @@ class DiscoveryUnitTests(unittest.TestCase):
 
 
 class LocalMockRelayIntegrationTests(unittest.TestCase):
-    def test_end_to_end_filter_and_shell_wrapper(self):
+    def test_end_to_end_filter_and_cli(self):
         async def run_test():
             conn_counts = {
                 "good": 0,
@@ -516,24 +516,23 @@ class LocalMockRelayIntegrationTests(unittest.TestCase):
                 # Duplicate spelling of "good" must only open ONE connection
                 self.assertEqual(conn_counts["good"], 1)
 
-                # Also verify ./filter_bitchat_relays.sh wrapper end-to-end
-                script = Path(__file__).resolve().parents[1] / "filter_bitchat_relays.sh"
+                # Also verify filter_bitchat_relays.py CLI end-to-end
+                script = Path(__file__).resolve().parents[1] / "filter_bitchat_relays.py"
                 env = os.environ.copy()
-                env["PYTHON"] = sys.executable
                 env["CONCURRENCY"] = "10"
                 env["NOSTR_SECRET_KEY"] = "03".zfill(64)
                 proc = await asyncio.to_thread(
                     subprocess.run,
-                    [str(script), "--dedupe", "--timeout", "4"],
+                    [sys.executable, str(script), "--dedupe", "--timeout", "4"],
                     input="\n".join(candidates) + "\n",
                     text=True,
                     capture_output=True,
                     env=env,
                     check=True,
                 )
-                sh_passed = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+                cli_passed = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
                 self.assertEqual(
-                    sh_passed,
+                    cli_passed,
                     {urls["good"], urls["auth_write"], urls["strict_compact"]},
                 )
             finally:

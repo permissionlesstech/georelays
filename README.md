@@ -21,7 +21,7 @@ The result is a small, scriptable pipeline:
 | Stage | Tool | Result |
 | --- | --- | --- |
 | Discover | `nostr_relay_discovery.py` | Functioning relays in `relay_discovery_results.json` (and optional inline BitChat list via `--bitchat-output`) |
-| Filter | `filter_bitchat_relays.py` / `filter_bitchat_relays.sh` | Relays that can read and write kind `20000` events |
+| Filter | `filter_bitchat_relays.py` | Relays that can read and write kind `20000` events |
 | Locate | `relays_geo_lookup.py` | Coordinates in `nostr_relays.csv` |
 
 ## Quick start
@@ -56,7 +56,7 @@ Or run the standalone async BitChat filter as a Unix pipe (no external `nak` bin
 
 ```bash
 jq -r '.functioning_relays[]' relay_discovery_results.json \
-  | ./filter_bitchat_relays.sh \
+  | python3 filter_bitchat_relays.py \
   | python3 relays_geo_lookup.py nostr_relays.csv
 ```
 

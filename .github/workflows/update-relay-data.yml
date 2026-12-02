@@ -31,7 +31,6 @@ jobs:
     
     - name: Make scripts executable
       run: |
-        chmod +x filter_bitchat_relays.sh
         chmod +x filter_bitchat_relays.py
         chmod +x relays_geo_lookup.py
     
