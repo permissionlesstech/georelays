@@ -42,7 +42,9 @@ jobs:
     
     - name: Update relay geolocation data
       run: |
-        sed 's|^wss://||' bitchat_relays.txt | python3 relays_geo_lookup.py nostr_relays.csv
+        sed 's|^wss://||' bitchat_relays.txt | python3 relays_geo_lookup.py nostr_relays.csv.new --strict-public
+        python3 scripts/validate_relay_csv.py --input nostr_relays.csv.new --baseline nostr_relays.csv
+        mv nostr_relays.csv.new nostr_relays.csv
         rm -f bitchat_relays.txt
     
     - name: Check for changes

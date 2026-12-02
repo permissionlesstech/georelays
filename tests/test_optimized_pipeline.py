@@ -112,7 +112,12 @@ class NostrNetUnitTests(unittest.TestCase):
 
     def test_dns_resolver_caches_and_handles_nodata_ipv6_fallback(self):
         async def run_test():
-            resolver = AsyncDNSResolver(dns_concurrency=8, ipv4_timeout=1.0, ipv6_timeout=1.0)
+            resolver = AsyncDNSResolver(
+                dns_concurrency=8,
+                ipv4_timeout=1.0,
+                ipv6_timeout=1.0,
+                allow_private_ips=False,
+            )
             calls = []
 
             async def fake_getaddrinfo(host, port, *, family=0, type=0):
@@ -124,7 +129,7 @@ class NostrNetUnitTests(unittest.TestCase):
                 if host == "v6only.example":
                     if family == socket.AF_INET:
                         raise socket.gaierror(socket.EAI_NODATA, "No address associated")
-                    return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::1", port, 0, 0))]
+                    return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700:4700::1111", port, 0, 0))]
                 if host == "flaky.example":
                     if calls.count(("flaky.example", socket.AF_INET)) == 1:
                         raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure")
@@ -133,8 +138,10 @@ class NostrNetUnitTests(unittest.TestCase):
 
             loop = asyncio.get_running_loop()
             with patch.object(loop, "getaddrinfo", side_effect=fake_getaddrinfo):
-                # IP literal bypasses getaddrinfo
-                self.assertEqual(await resolver.resolve("127.0.0.1", 443), ["127.0.0.1"])
+                # Private IP literal is blocked when allow_private_ips=False
+                self.assertEqual(await resolver.resolve("127.0.0.1", 443), [])
+                # Public IP literal bypasses getaddrinfo
+                self.assertEqual(await resolver.resolve("1.1.1.1", 443), ["1.1.1.1"])
 
                 # Positive result cached
                 self.assertEqual(await resolver.resolve("v4.example", 443), ["1.2.3.4"])
@@ -148,7 +155,7 @@ class NostrNetUnitTests(unittest.TestCase):
                 self.assertEqual(calls.count(("nx.example", socket.AF_INET6)), 0)
 
                 # EAI_NODATA falls back to AF_INET6
-                self.assertEqual(await resolver.resolve("v6only.example", 443), ["2001:db8::1"])
+                self.assertEqual(await resolver.resolve("v6only.example", 443), ["2606:4700:4700::1111"])
                 self.assertEqual(calls.count(("v6only.example", socket.AF_INET6)), 1)
 
                 # EAI_AGAIN retries once and succeeds
@@ -501,7 +508,12 @@ class LocalMockRelayIntegrationTests(unittest.TestCase):
                     f'"{urls["strict_compact"]}"',
                 ]
 
-                flt = BitChatRelayFilter(concurrency=10, timeout=4.0, open_timeout=2.0)
+                flt = BitChatRelayFilter(
+                    concurrency=10,
+                    timeout=4.0,
+                    open_timeout=2.0,
+                    allow_private_ips=True,
+                )
                 passed = await flt.filter_relays(candidates)
 
                 self.assertEqual(
@@ -523,7 +535,7 @@ class LocalMockRelayIntegrationTests(unittest.TestCase):
                 env["NOSTR_SECRET_KEY"] = "03".zfill(64)
                 proc = await asyncio.to_thread(
                     subprocess.run,
-                    [sys.executable, str(script), "--dedupe", "--timeout", "4"],
+                    [sys.executable, str(script), "--dedupe", "--allow-private", "--timeout", "4"],
                     input="\n".join(candidates) + "\n",
                     text=True,
                     capture_output=True,
@@ -641,6 +653,7 @@ class LocalMockRelayIntegrationTests(unittest.TestCase):
                         bitchat_timeout=3.0,
                         fetch_timeout=4.0,
                         idle_timeout=2.0,
+                        allow_private_ips=True,
                     )
                     functioning = await disc.discover_relays()
                     disc.save_results()

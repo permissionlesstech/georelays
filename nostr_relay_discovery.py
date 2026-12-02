@@ -12,7 +12,6 @@ import base64
 from collections import deque
 from dataclasses import dataclass, field
 import heapq
-import ipaddress
 import json
 import logging
 import os
@@ -32,8 +31,11 @@ from nostr_net import (
     compact_json,
     create_shared_ssl_context,
     dns_executor_scope,
+    is_valid_public_dns_hostname,
     load_nostr_private_key,
+    normalize_strict_relay_url,
     safe_concurrency,
+    sanitize_log_text,
     verify_bitchat_on_websocket,
 )
 
@@ -57,24 +59,12 @@ DEFAULT_BITCHAT_TIMEOUT = 4.5
 DEFAULT_SAVE_INTERVAL = 5.0
 NIP65_FALLBACK_THRESHOLD = 1
 
-_UNROUTABLE_SUFFIXES = (
-    ".onion",
-    ".i2p",
-    ".local",
-    ".localhost",
-    ".internal",
-    ".lan",
-    ".home",
-    ".arpa",
-    ".example",
-    ".invalid",
-    ".test",
-)
-
 _RELAY_URL_PATTERN = re.compile(
-    r"^wss?://[a-zA-Z0-9.-]+(?:\:[0-9]+)?(?:/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=-]*)?$"
+    r"^wss?://[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?(?::[0-9]{1,5})?/?\Z"
 )
-_NORMALIZE_WSS_PATTERN = re.compile(r"^(wss://[^/]+)/?$")
+_NORMALIZE_WSS_PATTERN = re.compile(
+    r"^(wss://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?)/?\Z"
+)
 
 
 @dataclass
@@ -136,6 +126,7 @@ class NostrRelayDiscovery:
         bitchat_timeout: float = DEFAULT_BITCHAT_TIMEOUT,
         prefer_nip65: bool = True,
         save_interval: float = DEFAULT_SAVE_INTERVAL,
+        allow_private_ips: bool = False,
     ):
         self.initial_relay = initial_relay
         self.max_depth = max_depth
@@ -161,6 +152,7 @@ class NostrRelayDiscovery:
         self.bitchat_timeout = float(bitchat_timeout)
         self.prefer_nip65 = bool(prefer_nip65)
         self.save_interval = float(save_interval)
+        self.allow_private_ips = bool(allow_private_ips)
 
         self.private_key = self._load_private_key(private_key)
         self._signer = NostrSigner(self.private_key)
@@ -168,6 +160,7 @@ class NostrRelayDiscovery:
         self._dns_resolver = AsyncDNSResolver(
             dns_concurrency=self.dns_concurrency,
             ipv4_timeout=min(2.0, float(self.connection_timeout)),
+            allow_private_ips=self.allow_private_ips,
         )
 
         # Discovery state
@@ -190,65 +183,43 @@ class NostrRelayDiscovery:
         self.relay_url_pattern = _RELAY_URL_PATTERN
 
     def is_valid_relay_url(self, url: str) -> bool:
-        """Validate if a URL looks like a valid relay URL"""
-        if not url or not isinstance(url, str):
-            return False
-
-        url = url.strip()
-        if not self.relay_url_pattern.match(url):
-            return False
-
-        try:
-            parsed = urlparse(url)
-            return (
-                parsed.scheme in ("ws", "wss")
-                and bool(parsed.netloc)
-                and len(parsed.netloc) > 0
-            )
-        except Exception:
-            return False
+        """Validate if a URL satisfies the strict GeoRelays/BitChat relay URL contract."""
+        return bool(
+            normalize_strict_relay_url(url, allow_private=self.allow_private_ips)
+        )
 
     def normalize_relay_url(self, url: str) -> str:
-        """Normalize relay URL (lowercase, drop trailing slash and default port).
+        """Validate and normalize relay URL (lowercase, drop trailing slash and default port).
 
         wss://host and wss://host:443 are the same relay. Keeping both lets
         bitchat spend two of the five nearest-geohash slots on one server.
         """
-        url = url.strip().lower()
-        match = _NORMALIZE_WSS_PATTERN.match(url)
-
-        if match:
-            matched_url = match.group(1)
-            if matched_url.endswith(":443"):
-                matched_url = matched_url[:-4]
-            logger.debug("matched url: %s", matched_url)
-            return matched_url
-        return ""
+        normalized = normalize_strict_relay_url(
+            url, allow_private=self.allow_private_ips
+        )
+        if normalized:
+            logger.debug("matched url: %s", normalized)
+        return normalized
 
     @staticmethod
     def _is_public_routable_host(url: str) -> bool:
-        """Filter out unroutable/local/Tor/single-label hostnames scraped from events."""
-        host = (urlparse(url).hostname or "").lower().rstrip(".")
-        if not host or "." not in host:
-            return False
-        if host.endswith(_UNROUTABLE_SUFFIXES):
-            return False
+        """Return True iff the URL's hostname is a public RFC 1123 DNS hostname."""
         try:
-            ip = ipaddress.ip_address(host)
-            return ip.is_global
+            host = (urlparse(url).hostname or "").lower()
         except ValueError:
-            return True
+            return False
+        return is_valid_public_dns_hostname(host)
 
     def _validate_and_normalize_cached(self, raw: Any) -> str:
-        """Fast cached URL validation + normalization for hot tag-scanning loops."""
+        """Fast cached strict URL validation + normalization for untrusted event tags."""
         if not raw or not isinstance(raw, str):
             return ""
         cached = self._url_norm_cache.get(raw)
         if cached is not None:
             return cached
 
-        # Cheap prefix rejection before regex/urlparse (eliminates >95% of p-tags)
-        stripped = raw.strip()
+        # Cheap prefix rejection before full parsing (eliminates >95% of p-tags)
+        stripped = raw.strip(" \t\r\n")
         if len(stripped) < 9 or (
             not stripped.startswith(("wss://", "WSS://", "Wss://"))
             and not stripped.lower().startswith("wss://")
@@ -256,11 +227,8 @@ class NostrRelayDiscovery:
             self._url_norm_cache[raw] = ""
             return ""
 
-        result = ""
-        if self.is_valid_relay_url(stripped):
-            candidate = self.normalize_relay_url(stripped)
-            if candidate and self._is_public_routable_host(candidate):
-                result = candidate
+        # Scraped remote tags are NEVER permitted to target private/local hosts.
+        result = normalize_strict_relay_url(stripped, allow_private=False)
         self._url_norm_cache[raw] = result
         return result
 
@@ -399,10 +367,18 @@ class NostrRelayDiscovery:
 
         if message_type == "NOTICE":
             notice_message = data[2] if len(data) > 2 else "unknown"
-            logger.debug("Received NOTICE from %s: %s", relay_url, notice_message)
+            logger.debug(
+                "Received NOTICE from %s: %s",
+                sanitize_log_text(relay_url),
+                sanitize_log_text(notice_message),
+            )
             return False, did_auth
 
-        logger.debug("Unexpected message type from %s: %s", relay_url, message_type)
+        logger.debug(
+            "Unexpected message type from %s: %s",
+            sanitize_log_text(relay_url),
+            sanitize_log_text(message_type),
+        )
         return False, did_auth
 
     async def _fetch_filter_on_socket(
@@ -677,16 +653,17 @@ class NostrRelayDiscovery:
 
             added = 0
             collapsed = 0
+            rejected = 0
             for raw_relay in existing_relays:
                 if not isinstance(raw_relay, str):
+                    rejected += 1
                     continue
-                normalized = self.normalize_relay_url(raw_relay)
+                normalized = normalize_strict_relay_url(
+                    raw_relay, allow_private=self.allow_private_ips
+                )
                 if not normalized:
-                    cleaned = raw_relay.strip()
-                    if self.is_valid_relay_url(cleaned):
-                        normalized = cleaned
-                    else:
-                        continue
+                    rejected += 1
+                    continue
                 if normalized in self.to_visit_set:
                     collapsed += 1
                     continue
@@ -699,6 +676,11 @@ class NostrRelayDiscovery:
                 logger.info(
                     "Collapsed %d duplicate/non-canonical existing relay URLs",
                     collapsed,
+                )
+            if rejected > 0:
+                logger.warning(
+                    "Rejected %d invalid or disallowed existing relay URLs",
+                    rejected,
                 )
 
             if added == 0:
@@ -1138,6 +1120,11 @@ async def main():
         ),
     )
     parser.add_argument(
+        "--allow-private",
+        action="store_true",
+        help="Allow ws:// and private/loopback relay hosts (for local testing only)",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable verbose logging",
@@ -1163,6 +1150,7 @@ async def main():
         bitchat_output_file=args.bitchat_output,
         bitchat_timeout=args.bitchat_timeout,
         prefer_nip65=not args.legacy_fetch,
+        allow_private_ips=args.allow_private,
     )
     if not discovery.is_valid_relay_url(args.initial_relay):
         print(f"Error: Invalid relay URL: {args.initial_relay}")

@@ -20,6 +20,7 @@ This project is organized as follows:
 - `/scripts` - Utility scripts for analysis and visualization
   - `track_relay_counts.py` - Script for analyzing historical relay count trends
   - `generate_relay_map.py` - Script for generating world maps and heatmaps
+  - `validate_relay_csv.py` - Pre-commit integrity validator for `nostr_relays.csv`
 - `/.github/workflows` - GitHub Actions workflow definitions
   - `update-relay-data.yml` - Runs daily at 6:00 AM UTC to update relay data
   - `relay-count-tracker.yml` - Runs after the data update to regenerate historical trend charts

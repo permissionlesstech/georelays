@@ -31,6 +31,7 @@ from nostr_net import (
     create_shared_ssl_context,
     dns_executor_scope,
     load_nostr_private_key,
+    normalize_strict_relay_url,
     safe_concurrency,
     verify_bitchat_on_websocket,
 )
@@ -58,6 +59,7 @@ class BitChatRelayFilter:
         op_timeout: float = DEFAULT_OP_TIMEOUT,
         close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
         private_key: Optional[str] = None,
+        allow_private_ips: bool = False,
     ):
         self.concurrency = safe_concurrency(concurrency)
         self.dns_concurrency = max(1, int(dns_concurrency))
@@ -65,6 +67,7 @@ class BitChatRelayFilter:
         self.open_timeout = min(self.timeout, max(0.5, float(open_timeout)))
         self.op_timeout = min(self.timeout, max(0.5, float(op_timeout)))
         self.close_timeout = float(close_timeout)
+        self.allow_private_ips = bool(allow_private_ips)
         self.private_key = load_nostr_private_key(
             private_key, arg_name="NOSTR_SECRET_KEY"
         )
@@ -73,13 +76,20 @@ class BitChatRelayFilter:
         self._dns_resolver = AsyncDNSResolver(
             dns_concurrency=self.dns_concurrency,
             ipv4_timeout=min(2.0, self.open_timeout),
+            allow_private_ips=self.allow_private_ips,
         )
 
     async def check_relay(self, relay_url: str) -> Tuple[bool, str]:
         """Verify kind 20000 read and write support on one relay over a single socket."""
+        normalized = normalize_strict_relay_url(
+            relay_url, allow_private=self.allow_private_ips
+        )
+        if not normalized:
+            return False, "invalid_url"
+
         loop = asyncio.get_running_loop()
         connect_kwargs = await self._dns_resolver.prepare_connect_kwargs(
-            relay_url,
+            normalized,
             ssl_context=self._ssl_context,
             open_timeout=self.open_timeout,
             close_timeout=self.close_timeout,
@@ -92,18 +102,18 @@ class BitChatRelayFilter:
         try:
             rem_open = min(self.open_timeout, max(0.5, deadline - loop.time()))
             connect_kwargs["open_timeout"] = rem_open
-            async with websockets.connect(relay_url, **connect_kwargs) as websocket:
+            async with websockets.connect(normalized, **connect_kwargs) as websocket:
                 remaining = min(self.op_timeout, deadline - loop.time())
                 if remaining <= 0:
                     return False, "timeout"
                 return await verify_bitchat_on_websocket(
                     websocket,
-                    relay_url,
+                    normalized,
                     self._signer,
                     timeout=remaining,
                 )
         except Exception as exc:
-            logger.debug("BitChat check failed for %s: %s", relay_url, exc)
+            logger.debug("BitChat check failed for %s: %s", normalized, exc)
             return False, f"err:{type(exc).__name__}"
 
     async def filter_relays(
@@ -128,7 +138,12 @@ class BitChatRelayFilter:
                 cleaned = clean_relay_input_line(raw)
                 if not cleaned:
                     continue
-                key = canonical_relay_key(cleaned)
+                normalized = normalize_strict_relay_url(
+                    cleaned, allow_private=self.allow_private_ips
+                )
+                if not normalized:
+                    continue
+                key = canonical_relay_key(normalized)
                 if not key[1]:
                     continue
                 bucket = groups.setdefault(key, [])
@@ -231,6 +246,11 @@ async def main(argv: Optional[List[str]] = None) -> int:
         help="Emit each canonical relay only once (collapsing :443 duplicates)",
     )
     parser.add_argument(
+        "--allow-private",
+        action="store_true",
+        help="Allow ws:// and private/loopback relay hosts (for local testing only)",
+    )
+    parser.add_argument(
         "--stats",
         action="store_true",
         help="Print timing and count summary to stderr",
@@ -268,6 +288,7 @@ async def main(argv: Optional[List[str]] = None) -> int:
             open_timeout=args.open_timeout,
             op_timeout=args.op_timeout,
             private_key=args.private_key,
+            allow_private_ips=args.allow_private,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)

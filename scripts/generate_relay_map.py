@@ -10,7 +10,9 @@ the distribution of relays around the world.
 The maps are saved in the assets directory.
 """
 
+import html
 import os
+import unicodedata
 import pandas as pd
 import matplotlib.pyplot as plt
 import folium
@@ -18,6 +20,17 @@ from folium.plugins import MarkerCluster
 import numpy as np
 from matplotlib.colors import LinearSegmentedColormap
 import time
+
+
+def escape_popup_text(value) -> str:
+    """Safely escape untrusted text for Folium HTML + JS template-literal popups."""
+    text = "".join(
+        "" if unicodedata.category(ch) in {"Cc", "Cf"} else ch for ch in str(value)
+    )
+    escaped = html.escape(text, quote=True)
+    # Folium wraps popup HTML inside JS backtick template literals ($(`...`)).
+    return escaped.replace("`", "&#96;").replace("$", "&#36;")
+
 
 def create_interactive_map(df, output_path):
     """
@@ -37,7 +50,7 @@ def create_interactive_map(df, output_path):
     for idx, row in df.iterrows():
         folium.Marker(
             location=[row['Latitude'], row['Longitude']],
-            popup=row['Relay URL'],
+            popup=folium.Popup(escape_popup_text(row['Relay URL']), max_width=300),
             icon=folium.Icon(color='blue', icon='signal', prefix='fa')
         ).add_to(marker_cluster)
     
