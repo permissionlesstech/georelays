@@ -19,10 +19,12 @@ import base64
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Set, List, Dict, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 import websockets
 import websockets.exceptions
 from embit import ec
+
+from relays_geo_lookup import canonical_relay_url
 
 
 # Configure logging
@@ -75,7 +77,7 @@ class NostrRelayDiscovery:
         self.to_visit: deque = deque()  # (relay_url, depth) - will be populated by load_existing_results
         self.to_visit_set: Set[str] = set()
         self.visited_relays: Set[str] = set()
-        self.functioning_relays: Set[str] = set()
+        self.functioning_relays: Dict[str, str] = {}
         
         # Statistics
         self.stats = RelayDiscoveryStats()
@@ -499,7 +501,7 @@ class NostrRelayDiscovery:
             with open(self.output_file, 'r') as f:
                 data = json.load(f)
             
-            existing_relays = data.get('functioning_relays', [])
+            existing_relays = list(dict.fromkeys(data.get('functioning_relays', [])))
             logger.info(f"Found {len(existing_relays)} existing functioning relays to verify")
             
             if not existing_relays:
@@ -566,14 +568,23 @@ class NostrRelayDiscovery:
             functioning_relays_batch = []
             for relay_url, is_functioning in test_results.items():
                 if is_functioning:
-                    self.functioning_relays.add(relay_url)
-                    self.stats.functioning_relays += 1
+                    # Test both spellings from older snapshots, but publish one
+                    # URL per endpoint. Only prefer the canonical URL if it worked.
+                    parsed = urlsplit(canonical_relay_url(relay_url))
+                    canonical = parsed._replace(
+                        netloc=parsed.netloc.lower(),
+                        path="" if parsed.path == "/" else parsed.path,
+                    ).geturl()
+                    if canonical not in self.functioning_relays or relay_url == canonical:
+                        self.functioning_relays[canonical] = relay_url
                     
                     # Only add to event fetching if we haven't reached max depth
                     depth = batch_depth_map[relay_url]
                     if depth < self.max_depth:
                         functioning_relays_batch.append(relay_url)
             
+            self.stats.functioning_relays = len(self.functioning_relays)
+
             # Fetch events from all functioning relays concurrently
             if functioning_relays_batch:
                 events_results = await self.fetch_events_from_relays(functioning_relays_batch)
@@ -602,7 +613,7 @@ class NostrRelayDiscovery:
                 self.stats.print_stats()
         
         logger.info("Discovery completed!")
-        return self.functioning_relays
+        return set(self.functioning_relays.values())
     
     def save_results(self, output_file: str = None):
         """Save discovery results to a JSON file"""
@@ -631,7 +642,7 @@ class NostrRelayDiscovery:
                 "existing_relays_failed": self.stats.existing_relays_failed,
                 "discovery_duration": time.time() - self.stats.start_time
             },
-            "functioning_relays": list(self.functioning_relays)
+            "functioning_relays": list(self.functioning_relays.values())
         }
         
         with open(output_file, 'w') as f:
