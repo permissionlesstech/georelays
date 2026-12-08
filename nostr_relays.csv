@@ -1,5 +1,6 @@
 Relay URL,Latitude,Longitude
 2-25-5-92.sslip.io,48.8575,2.35138
+21milionidinostr.duckdns.org,41.8919,12.5113
 adre.su,59.9311,30.3609
 archive.purplerelay.com,40.7357,-74.1724
 articles.layer3.news,37.3387,-121.885
@@ -11,7 +12,6 @@ bcast.girino.org,40.7357,-74.1724
 bcast.seutoba.com.br,40.7357,-74.1724
 bitchat.nostr1.com,40.7057,-74.0136
 bitcoiner.social,47.6743,-117.112
-borgar.lol,52.3676,4.90414
 bread.nostrsms.com,40.8218,-74.45
 bridge.tagomago.me,42.3601,-71.0589
 bruh.samt.st,40.7357,-74.1724
@@ -20,7 +20,7 @@ budabit.nostr1.com,40.7057,-74.0136
 buzz.cashu.space,40.7357,-74.1724
 cache.trustr.ing,43.6548,-79.3885
 cdn.satellite.earth,40.8302,-74.1299
-chat-relay.zap-work.com,40.7357,-74.1724
+chat-relay.zap-work.com,40.7128,-74.006
 chorus.bonsai.com,39.0438,-77.4874
 conduit-congee.fly.dev,38.7946,-106.535
 cs-relay.nostrdev.com,50.4754,12.3683
@@ -31,6 +31,7 @@ dm-test-nostr-rs-42-disabled.samt.st,40.7357,-74.1724
 dm-test-strfry-discovery.samt.st,40.7357,-74.1724
 dm-test-strfry-generic.samt.st,40.7357,-74.1724
 ec1.f7z.io,60.1699,24.9384
+ec2.f7z.io,60.1699,24.9384
 eusebioargueta.duckdns.org,20.5978,-100.33
 fanfares.nostr1.com,40.7057,-74.0136
 free.relayted.de,50.1109,8.68213
@@ -38,11 +39,11 @@ freelay.sovbit.host,60.1699,24.9384
 gnostr.com,50.1113,8.71743
 hasky.chat,40.7824,-74.0711
 inbox.scuba323.com,40.8218,-74.45
+inbox.stservices.io,60.1699,24.9384
 kirsten-swasey.spaces.flotilla.social,47.4748,-122.273
 m.kojira.io,40.7357,-74.1724
 macmini-umbrel.tail027f52.ts.net,50.1109,8.68213
 memlay.v0l.io,53.3498,-6.26031
-mrelay.nosquerade.app,40.7128,-74.006
 n.kojira.io,40.7357,-74.1724
 nexus-br.libernet.app,40.7357,-74.1724
 nip85-staging.nosfabrica.com,39.0997,-94.5786
@@ -52,6 +53,8 @@ nos.donp.org,37.4719,-121.92
 nos.lol,50.4754,12.3683
 nosflare-leefcore.leefcore.workers.dev,40.7357,-74.1724
 nostr-01.uid.ovh,48.5734,7.75211
+nostr-01.yakihonne.com,1.32123,103.695
+nostr-02.yakihonne.com,1.32123,103.695
 nostr-check.me,40.7357,-74.1724
 nostr-kyomu-haskell.onrender.com,37.7775,-122.397
 nostr-relay.cbrx.io,40.7357,-74.1724
@@ -63,7 +66,6 @@ nostr-rs-relay.dev.fedibtc.com,39.0438,-77.4874
 nostr-sweden.duckdns.org,52.52,13.405
 nostr.0x7e.xyz,47.4949,8.71954
 nostr.21crypto.ch,46.2044,6.14316
-nostr.2h2o.io,39.6323,-86.8579
 nostr.88mph.life,52.1941,-2.21905
 nostr.alex71btc.com,40.7357,-74.1724
 nostr.azzamo.net,52.2633,21.0283
@@ -73,16 +75,16 @@ nostr.bitcoinx.gr,49.0203,8.44001
 nostr.bond,50.1109,8.68213
 nostr.carroarmato0.be,51.0355,4.48285
 nostr.casabitcoin.space,40.7357,-74.1724
-nostr.christiansass.de,51.7265,10.6109
+nostr.christiansass.de,50.9803,11.329
 nostr.computingcache.com,45.5341,-122.956
 nostr.culturanerd.it,50.1154,8.68058
 nostr.data.haus,50.4754,12.3683
-nostr.dzo-hadar.ts.net,35.6764,139.65
 nostr.easycryptosend.it,40.7357,-74.1724
 nostr.girino.org,40.7357,-74.1724
 nostr.guion.io,40.7357,-74.1724
 nostr.hetuniversum.nl,40.7357,-74.1724
 nostr.hifish.org,47.4009,8.57814
+nostr.infero.net,35.6764,139.65
 nostr.islandarea.net,35.4669,-97.6473
 nostr.janx.com,40.7357,-74.1724
 nostr.last.nl,52.6692,5.07639
@@ -91,8 +93,10 @@ nostr.mad-social.net,50.4754,12.3683
 nostr.malin.onl,40.7357,-74.1724
 nostr.middling.mydns.jp,35.8099,140.12
 nostr.mom,50.4754,12.3683
-nostr.myshosholoza.co.za,52.3913,4.66545
+nostr.n7ekb.net,47.6061,-122.333
+nostr.now,35.8099,140.12
 nostr.overmind.lol,40.7357,-74.1724
+nostr.oxtr.dev,50.4754,12.3683
 nostr.pbfs.io,50.4754,12.3683
 nostr.plantroon.com,50.1013,8.62643
 nostr.pro.aw,40.7357,-74.1724
@@ -110,7 +114,6 @@ nostr.stakey.net,52.6485,4.73787
 nostr.tac.lol,47.4748,-122.273
 nostr.tagomago.me,42.3601,-71.0589
 nostr.tail67ca90.ts.net,40.7128,-74.006
-nostr.thebiglake.org,32.71,-96.6745
 nostr.trcjr.xyz,35.3821,-78.5486
 nostr.trepechov.com,49.4543,11.0746
 nostr.trevena.info,40.7357,-74.1724
@@ -137,6 +140,7 @@ openrelay.ziomc.com,45.4642,9.18998
 outlet-liked-avon-ferry.trycloudflare.com,40.7357,-74.1724
 paresia.zobrak.net,48.8575,2.35138
 plebchain.club,40.7357,-74.1724
+portal-relay.pareto.space,49.0291,8.35696
 publico.159-54-134-72.sslip.io,20.5978,-100.33
 purplerelay.com,40.7357,-74.1724
 pymd.kamp.site,38.9072,-77.0369
@@ -158,6 +162,7 @@ relay.agentry.com,42.8864,-78.8784
 relay.anchorman.app,40.7357,-74.1724
 relay.anchorman.lol,40.7357,-74.1724
 relay.angor.io,48.1045,11.6004
+relay.artio.inf.unibe.ch,46.9501,7.43678
 relay.artx.market,42.7736,-81.1804
 relay.atsocy.com,40.7357,-74.1724
 relay.beginningend.com,35.2227,-97.4786
@@ -180,15 +185,13 @@ relay.conduit.market,38.7946,-106.535
 relay.crovaxon.de,53.0777,7.41516
 relay.cyberguy.fyi,52.3676,4.90414
 relay.czas.plus,50.1109,8.68213
-relay.damus.io,40.7357,-74.1724
-relay.decentnewsroom.com,50.4754,12.3683
 relay.decentralia.fr,51.5072,-0.127586
+relay.degmods.com,50.4754,12.3683
 relay.digitalhowl.ch,40.7357,-74.1724
 relay.directsponsor.net,42.8864,-78.8784
 relay.ditto.pub,40.7357,-74.1724
 relay.dreamith.to,40.7357,-74.1724
 relay.duck1123.com,40.7357,-74.1724
-relay.dwadziesciajeden.pl,52.2297,21.0122
 relay.dyne.org,49.0291,8.35705
 relay.earthly.city,43.9843,-121.224
 relay.edufeed.org,49.4521,11.0767
@@ -198,10 +201,10 @@ relay.favillakey.io,-27.4705,153.026
 relay.fiatdenier.com,43.7787,-79.5393
 relay.flashapp.me,43.6548,-79.3885
 relay.formstr.app,40.7357,-74.1724
-relay.froth.zone,60.1699,24.9384
 relay.fundstr.me,42.3601,-71.0589
 relay.getsafebox.app,43.6532,-79.3832
 relay.gorrdy.cz,50.1109,8.68213
+relay.grammstr.com,38.7946,-106.535
 relay.grunq.com,50.3986,8.07958
 relay.guggero.org,46.5971,9.59652
 relay.gulugulu.moe,40.7357,-74.1724
@@ -218,7 +221,7 @@ relay.kobo.plebeian.app,51.5072,-0.127586
 relay.layer.systems,40.7357,-74.1724
 relay.lightning.pub,39.0438,-77.4874
 relay.littlebitstudios.com,34.8688,-86.5502
-relay.lotek-distro.com,40.7357,-74.1724
+relay.lotek-distro.com,40.7128,-74.006
 relay.loveisbitcoin.com,40.7357,-74.1724
 relay.ltgnet.work:8443,51.0511,-114.075
 relay.mappingbitcoin.com,40.7357,-74.1724
@@ -234,9 +237,8 @@ relay.netr0.com,40.7357,-74.1724
 relay.nmail.li,50.9871,2.12554
 relay.nostar.org,40.7357,-74.1724
 relay.nostr-check.me,40.7357,-74.1724
-relay.nostr.black,40.7128,-74.006
+relay.nostr.black,40.7357,-74.1724
 relay.nostr.blockhenge.com,39.0438,-77.4874
-relay.nostr.bond,51.2277,6.77346
 relay.nostr.channel,45.5019,-73.5674
 relay.nostr.com,50.1109,8.68213
 relay.nostr.dev.br,48.1045,11.6004
@@ -244,7 +246,6 @@ relay.nostr.net,40.7357,-74.1724
 relay.nostrcade.com,41.8833,-87.6324
 relay.nostrcheck.me,40.7357,-74.1724
 relay.nostrdam.com,35.694,139.754
-relay.nostrfeed.com,60.1699,24.9384
 relay.nostrhub.fr,48.1045,11.6004
 relay.nostrian-conquest.com,41.223,-111.974
 relay.nostriches.club,40.7357,-74.1724
@@ -264,17 +265,15 @@ relay.paulstephenborile.com,49.4543,11.0746
 relay.phostrich.com,40.55,-74.4758
 relay.piazza.today,51.5072,-0.127586
 relay.pigeoncoin.net,40.7357,-74.1724
-relay.plebchain.club,40.7128,-74.006
+relay.plebchain.club,40.7357,-74.1724
 relay.plebdevs.com,41.2619,-95.8608
 relay.plebeain.com,37.3598,-121.981
 relay.plebeian.market,50.1109,8.68213
-relay.pornstr.net,53.3498,-6.26031
 relay.pprgb.app,40.7357,-74.1724
 relay.primal.net,40.7357,-74.1724
 relay.qstr.app,50.1109,8.68213
 relay.rebelbase.social,50.7395,3.23603
 relay.reckless.plebeian.app,51.5072,-0.127586
-relay.routstr.com,59.3327,18.0656
 relay.ru.ac.th,13.7607,100.627
 relay.s-w.art,40.7357,-74.1724
 relay.samt.st,40.8302,-74.1299
@@ -285,6 +284,7 @@ relay.scuba323.com,40.8218,-74.45
 relay.shadowbip.com,54.352,18.6466
 relay.sharegap.net,40.7357,-74.1724
 relay.shychat.lol,39.8965,-80.1792
+relay.sigit.io,50.4754,12.3683
 relay.silentmode.st,50.8933,6.05805
 relay.sincensura.org,40.7357,-74.1724
 relay.snort.social,53.3498,-6.26031
@@ -298,8 +298,6 @@ relay.tapestry.ninja,40.8054,-74.0241
 relay.tnsor.network,40.7357,-74.1724
 relay.tortuganet.com,39.0945,-94.5812
 relay.trustr.ing,43.6548,-79.3885
-relay.twentyone.ist,43.6532,-79.3832
-relay.underorion.se,50.1109,8.68213
 relay.veganostr.com,60.1699,24.9384
 relay.vinculum0.net,50.4754,12.3683
 relay.vrtmrz.net,40.7357,-74.1724
@@ -307,6 +305,8 @@ relay.wasabiwallet.io,40.7357,-74.1724
 relay.wavlake.com,41.2619,-95.8608
 relay.wisp.talk,49.4543,11.0746
 relay.zone667.com,60.1699,24.9384
+relay01.lnfi.network,35.6764,139.65
+relay02.lnfi.network,35.6764,139.65
 relay1.plor.dev,43.1767,-89.7948
 relay1.privkey.io,25.7617,-80.1918
 relay2.0xprivacy.online,40.7357,-74.1724
@@ -324,6 +324,7 @@ rilo.nostria.app,40.7357,-74.1724
 schnorr.me,40.7357,-74.1724
 scores.brainstorm.world,39.0997,-94.5786
 slick.mjex.me,39.0418,-77.4744
+social.amanah.eblessing.co,48.1045,11.6004
 soloco.nl,40.7357,-74.1724
 spamspamspamspam.rest,40.7357,-74.1724
 spurline.safebox.dev,43.6532,-79.3832
@@ -336,7 +337,7 @@ temp.iris.to,40.7357,-74.1724
 test.relays.nuts.cash,52.3676,4.90414
 testnet.samt.st,40.7357,-74.1724
 testr.nymble.world,40.8054,-74.0241
-top.testrelay.top,40.7357,-74.1724
+top.testrelay.top,40.7128,-74.006
 vault.iris.to,40.7357,-74.1724
 veil.contact,50.9871,2.12554
 wheat.oslim.dev,40.7357,-74.1724
