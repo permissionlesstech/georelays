@@ -24,6 +24,11 @@ from nostr_net import (
 _DISALLOWED_CSV_URL_CHARS = frozenset(' \t\r\n"\'<>`$\\;,')
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
 
+# Unbounded getaddrinfo() floods the default thread pool and slows the whole
+# lookup. 64 in-flight resolutions kept the published relay set identical and
+# finished faster on the same host list.
+DNS_CONCURRENCY = 64
+
 # Configuration
 DB_URL = "https://github.com/sapics/ip-location-db/releases/download/latest/dbip-city-ipv4-num.csv.gz"
 DB_FILENAME_GZ = "dbip-city-ipv4-num.csv.gz"
@@ -288,12 +293,18 @@ async def main():
 
     print(f"Processing {len(selected_urls)} relays...")
     
-    # Process concurrently
-    tasks = [
-        resolve_and_locate(canonical, raw_url, db, strict_public=args.strict_public)
-        for canonical, raw_url in selected_urls.items()
-    ]
-    results = await asyncio.gather(*tasks)
+    # Process concurrently, with a bound on in-flight DNS lookups.
+    dns_limit = asyncio.Semaphore(DNS_CONCURRENCY)
+
+    async def _bounded_locate(canonical: str, raw_url: str):
+        async with dns_limit:
+            return await resolve_and_locate(
+                canonical, raw_url, db, strict_public=args.strict_public
+            )
+
+    results = await asyncio.gather(
+        *(_bounded_locate(canonical, raw_url) for canonical, raw_url in selected_urls.items())
+    )
     
     # Write Output
     success_count = 0
