@@ -29,12 +29,89 @@ DB_URL = "https://github.com/sapics/ip-location-db/releases/download/latest/dbip
 DB_FILENAME_GZ = "dbip-city-ipv4-num.csv.gz"
 DB_FILENAME = "dbip-city-ipv4-num.csv"
 
+def _load_geoip_ranges_csv(db_path: str) -> Tuple[List[int], List[int], List[Tuple[str, str]]]:
+    """Parse GeoIP ranges with the stdlib CSV reader."""
+    starts: List[int] = []
+    ends: List[int] = []
+    locations: List[Tuple[str, str]] = []
+    with open(db_path, "r", encoding="utf-8") as f:
+        reader = csv.reader(f)
+        for row in reader:
+            if not row or row[0].startswith("#"):
+                continue
+            if len(row) < 9:
+                continue
+            try:
+                start_ip = int(row[0])
+                end_ip = int(row[1])
+            except ValueError:
+                continue
+            lat = row[7]
+            lon = row[8]
+            if lat and lon:
+                starts.append(start_ip)
+                ends.append(end_ip)
+                locations.append((lat, lon))
+    return starts, ends, locations
+
+
+def _load_geoip_ranges_arrow(db_path: str):
+    """Parse GeoIP ranges with PyArrow, keeping coordinate text unchanged."""
+    import pyarrow as pa
+    import pyarrow.csv as pacsv
+    import pyarrow.compute as pc
+
+    table = pacsv.read_csv(
+        db_path,
+        read_options=pacsv.ReadOptions(autogenerate_column_names=True),
+        convert_options=pacsv.ConvertOptions(
+            include_columns=["f0", "f1", "f7", "f8"],
+            column_types={
+                "f0": pa.string(),
+                "f1": pa.string(),
+                "f7": pa.string(),
+                "f8": pa.string(),
+            },
+        ),
+    )
+    start_col = table.column("f0")
+    lat_col = table.column("f7")
+    lon_col = table.column("f8")
+    mask = pc.and_(
+        pc.invert(pc.starts_with(start_col, "#")),
+        pc.and_(
+            pc.and_(pc.is_valid(lat_col), pc.not_equal(lat_col, "")),
+            pc.and_(pc.is_valid(lon_col), pc.not_equal(lon_col, "")),
+        ),
+    )
+    table = table.filter(mask)
+    # Keep coordinates in Arrow columns. Building 3.6 million Python tuples
+    # costs more than the CSV parse this path is meant to replace.
+    starts = pc.cast(table.column("f0"), pa.int64()).to_numpy()
+    ends = pc.cast(table.column("f1"), pa.int64()).to_numpy()
+    return starts, ends, table.column("f7"), table.column("f8")
+
+
+def _load_geoip_ranges(db_path: str):
+    """Load GeoIP ranges, preferring PyArrow when it is installed."""
+    try:
+        import pyarrow.csv  # noqa: F401
+    except ImportError:
+        return _load_geoip_ranges_csv(db_path)
+    try:
+        return _load_geoip_ranges_arrow(db_path)
+    except Exception:
+        return _load_geoip_ranges_csv(db_path)
+
+
 class GeoIPDatabase:
     def __init__(self, db_path: str):
         self.db_path = db_path
         self.starts = []
         self.ends = []
         self.locations = []
+        self._lats = None
+        self._lons = None
         self.loaded = False
 
     def ensure_db_exists(self):
@@ -67,37 +144,18 @@ class GeoIPDatabase:
 
         print("Loading GeoIP database into memory...")
         try:
-            # The CSV format is expected to be: start_ip_int, end_ip_int, country, state, city, ..., lat, lon
-            # Based on the bash script, lat is col 7 (index 7) and lon is col 8 (index 8) if split by comma?
-            # Bash script:
-            # start=f[0], end=f[1]
-            # lat=f[7], lon=f[8] (indices are 0-based)
-            
-            self.starts = []
-            self.ends = []
-            self.locations = []
-            
-            with open(self.db_path, 'r', encoding='utf-8') as f:
-                reader = csv.reader(f)
-                for row in reader:
-                    if not row or row[0].startswith('#'):
-                        continue
-                    if len(row) < 9: # We need at least up to index 8
-                        continue
-                        
-                    try:
-                        start_ip = int(row[0])
-                        end_ip = int(row[1])
-                        lat = row[7]
-                        lon = row[8]
-                        
-                        if lat and lon:
-                            self.starts.append(start_ip)
-                            self.ends.append(end_ip)
-                            self.locations.append((lat, lon))
-                    except ValueError:
-                        continue
-                        
+            # The CSV format is: start_ip_int, end_ip_int, country, state, city, ..., lat, lon
+            # lat is column 7 and lon is column 8. City names can contain '#', so the
+            # reader must not treat '#' as a comment marker.
+            loaded = _load_geoip_ranges(self.db_path)
+            self.starts, self.ends = loaded[0], loaded[1]
+            if len(loaded) == 4:
+                self._lats, self._lons = loaded[2], loaded[3]
+                self.locations = []
+            else:
+                self.locations = loaded[2]
+                self._lats = None
+                self._lons = None
             self.loaded = True
             print(f"Loaded {len(self.starts)} IP ranges.")
         except Exception as e:
@@ -126,6 +184,8 @@ class GeoIPDatabase:
         # Check the range at idx - 1
         matched_idx = idx - 1
         if self.starts[matched_idx] <= ip_num <= self.ends[matched_idx]:
+            if self._lats is not None:
+                return (self._lats[matched_idx].as_py(), self._lons[matched_idx].as_py())
             return self.locations[matched_idx]
             
         return None
