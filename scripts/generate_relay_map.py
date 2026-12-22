@@ -831,7 +831,8 @@ def _draw_regional_distribution_bar(fig: plt.Figure, df: pd.DataFrame) -> None:
     if not regions:
         return
 
-    fig.canvas.draw()
+    # Label widths only need the Agg renderer. A full canvas draw repaints the
+    # Robinson basemap and costs several seconds on each map.
     renderer = fig.canvas.get_renderer()
     fig_w_px = fig.get_figwidth() * fig.dpi
 
