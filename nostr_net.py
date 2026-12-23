@@ -63,11 +63,18 @@ def has_disallowed_control_chars(value: str) -> bool:
     return any(unicodedata.category(ch) in {"Cc", "Cf"} for ch in value)
 
 
+_CONTROL_CATEGORIES = frozenset(("Cc", "Cf"))
+
+
 def sanitize_log_text(value: Any, max_len: int = 200) -> str:
     """Strip control/ANSI characters from untrusted relay strings before logging."""
     text = str(value)
+    if text.isascii() and text.isprintable():
+        if len(text) > max_len:
+            return text[:max_len] + "..."
+        return text
     cleaned = "".join(
-        " " if unicodedata.category(ch) in {"Cc", "Cf"} else ch for ch in text
+        " " if unicodedata.category(ch) in _CONTROL_CATEGORIES else ch for ch in text
     )
     if len(cleaned) > max_len:
         return cleaned[:max_len] + "..."
