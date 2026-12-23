@@ -130,21 +130,27 @@ class GeoIPDatabase:
             
         return None
 
+_WS_SCHEME_RE = re.compile(r'^wss?://')
+_WS_SCHEME_CAPTURE_RE = re.compile(r'^(wss?://)(.*)$', flags=re.IGNORECASE)
+_HOST_PORT_SPLIT_RE = re.compile(r'[:/?#]')
+_HOST_PATH_SPLIT_RE = re.compile(r'[/?#]')
+
+
 def clean_url(url: str) -> str:
     """Extracts hostname from a Relay URL."""
     # Remove protocol
-    url = re.sub(r'^wss?://', '', url)
-    return re.split(r'[:/?#]', url, maxsplit=1)[0]
+    url = _WS_SCHEME_RE.sub('', url)
+    return _HOST_PORT_SPLIT_RE.split(url, maxsplit=1)[0]
 
 def canonical_relay_url(url: str) -> str:
     """Drop the scheme's default port for comparison. Scheme-less inputs use WSS."""
     url = url.strip()
     scheme = ''
     rest = url
-    match = re.match(r'^(wss?://)(.*)$', url, flags=re.IGNORECASE)
+    match = _WS_SCHEME_CAPTURE_RE.match(url)
     if match:
         scheme, rest = match.group(1).lower(), match.group(2)
-    host = re.split(r'[/?#]', rest, maxsplit=1)[0]
+    host = _HOST_PATH_SPLIT_RE.split(rest, maxsplit=1)[0]
     path = rest[len(host):]
     default_port = ':80' if scheme == 'ws://' else ':443'
     return scheme + host.removesuffix(default_port) + path
