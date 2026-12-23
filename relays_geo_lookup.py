@@ -130,6 +130,86 @@ class GeoIPDatabase:
             
         return None
 
+    def lookup_many(self, ips: List[str]) -> Dict[str, Tuple[str, str]]:
+        """Resolve a batch of IPv4 strings in a single streaming scan of the CSV.
+
+        Avoids loading millions of unused IP ranges into memory and stops
+        scanning as soon as every target IP has been passed.
+        """
+        targets: Dict[int, List[str]] = {}
+        for ip_str in ips:
+            try:
+                ip_num = struct.unpack("!L", socket.inet_aton(ip_str))[0]
+            except socket.error:
+                continue
+            bucket = targets.get(ip_num)
+            if bucket is None:
+                targets[ip_num] = [ip_str]
+            elif ip_str not in bucket:
+                bucket.append(ip_str)
+
+        if not targets:
+            return {}
+
+        if self.loaded:
+            results: Dict[str, Tuple[str, str]] = {}
+            for ip_num, ip_list in targets.items():
+                idx = bisect.bisect_right(self.starts, ip_num)
+                if idx > 0 and self.starts[idx - 1] <= ip_num <= self.ends[idx - 1]:
+                    loc = self.locations[idx - 1]
+                    for ip_str in ip_list:
+                        results[ip_str] = loc
+            return results
+
+        if not os.path.exists(self.db_path):
+            self.ensure_db_exists()
+
+        sorted_nums = sorted(targets)
+        ti = 0
+        tn = len(sorted_nums)
+        next_target = sorted_nums[0]
+        results = {}
+
+        with open(self.db_path, 'rb') as f:
+            for line in f:
+                if not line or line[0:1] == b'#':
+                    continue
+                c1 = line.find(b',')
+                if c1 <= 0:
+                    continue
+                c2 = line.find(b',', c1 + 1)
+                if c2 <= c1:
+                    continue
+                try:
+                    end_ip = int(line[c1 + 1:c2])
+                except ValueError:
+                    continue
+                if end_ip < next_target:
+                    continue
+                try:
+                    start_ip = int(line[:c1])
+                except ValueError:
+                    continue
+                while ti < tn and next_target < start_ip:
+                    ti += 1
+                    if ti < tn:
+                        next_target = sorted_nums[ti]
+                if ti >= tn:
+                    break
+                if next_target <= end_ip:
+                    row = next(csv.reader([line.decode('utf-8', errors='replace')]))
+                    if len(row) >= 9 and row[7] and row[8]:
+                        loc = (row[7], row[8])
+                        while ti < tn and next_target <= end_ip:
+                            for ip_str in targets[next_target]:
+                                results[ip_str] = loc
+                            ti += 1
+                            if ti < tn:
+                                next_target = sorted_nums[ti]
+                        if ti >= tn:
+                            break
+        return results
+
 def clean_url(url: str) -> str:
     """Extracts hostname from a Relay URL."""
     # Remove protocol
@@ -194,6 +274,32 @@ def is_safe_relay_input(url: str, *, strict_public: bool = False) -> bool:
     return True
 
 
+async def resolve_ips(
+    url: str,
+    raw_url: str,
+    *,
+    strict_public: bool = False,
+) -> Optional[Tuple[str, List[str]]]:
+    """Resolves URL to deduplicated allowed IPv4 addresses."""
+    if not is_safe_relay_input(raw_url, strict_public=strict_public):
+        return None
+    hostname = clean_url(url)
+    if not hostname:
+        return None
+
+    try:
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(hostname, None, family=socket.AF_INET)
+        if not infos:
+            return None
+        resolved_ips = list(dict.fromkeys(info[4][0] for info in infos))
+        if strict_public and any(not is_global_ip(ip) for ip in resolved_ips):
+            return None
+        return (raw_url, resolved_ips)
+    except Exception:
+        return None
+
+
 async def resolve_and_locate(
     url: str,
     raw_url: str,
@@ -202,36 +308,16 @@ async def resolve_and_locate(
     strict_public: bool = False,
 ) -> Optional[Tuple[str, str, str]]:
     """Resolves URL and looks up Geo location."""
-    if not is_safe_relay_input(raw_url, strict_public=strict_public):
+    resolved = await resolve_ips(url, raw_url, strict_public=strict_public)
+    if not resolved:
         return None
-    hostname = clean_url(url)
-    if not hostname:
-        return None
-        
-    try:
-        # Async DNS resolution
-        loop = asyncio.get_running_loop()
-        # getaddrinfo returns list of (family, type, proto, canonname, sockaddr)
-        # sockaddr is (address, port) for IPv4
-        infos = await loop.getaddrinfo(hostname, None, family=socket.AF_INET)
-        
-        if not infos:
-            return None
-            
-        resolved_ips = list(dict.fromkeys(info[4][0] for info in infos))
-        if strict_public and any(not is_global_ip(ip) for ip in resolved_ips):
-            return None
-
-        # Pick the first allowed IPv4 address with known coordinates
-        for ip in resolved_ips:
-            loc = geo_db.lookup(ip)
-            if loc:
-                lat, lon = loc
-                return (raw_url, lat, lon)
-        return None
-            
-    except Exception:
-        return None
+    _, resolved_ips = resolved
+    for ip in resolved_ips:
+        loc = geo_db.lookup(ip)
+        if loc:
+            lat, lon = loc
+            return (raw_url, lat, lon)
+    return None
 
 async def main():
     parser = argparse.ArgumentParser(description="Resolve Nostr relay URLs to Geo coordinates.")
@@ -250,10 +336,9 @@ async def main():
     
     args = parser.parse_args()
     
-    # Setup DB
+    # Setup DB (stream only matching IP ranges after DNS resolution)
     db = GeoIPDatabase(args.db)
     db.ensure_db_exists()
-    db.load()
     
     # Read URLs
     urls = []
@@ -288,12 +373,35 @@ async def main():
 
     print(f"Processing {len(selected_urls)} relays...")
     
-    # Process concurrently
+    # Resolve DNS concurrently, then stream the GeoIP CSV once for only those IPs
     tasks = [
-        resolve_and_locate(canonical, raw_url, db, strict_public=args.strict_public)
+        resolve_ips(canonical, raw_url, strict_public=args.strict_public)
         for canonical, raw_url in selected_urls.items()
     ]
-    results = await asyncio.gather(*tasks)
+    resolved_entries = await asyncio.gather(*tasks)
+
+    all_ips = [
+        ip
+        for entry in resolved_entries
+        if entry
+        for ip in entry[1]
+    ]
+    locations = db.lookup_many(all_ips)
+
+    results = []
+    for entry in resolved_entries:
+        if not entry:
+            results.append(None)
+            continue
+        raw_url, resolved_ips = entry
+        matched = None
+        for ip in resolved_ips:
+            loc = locations.get(ip)
+            if loc:
+                lat, lon = loc
+                matched = (raw_url, lat, lon)
+                break
+        results.append(matched)
     
     # Write Output
     success_count = 0
