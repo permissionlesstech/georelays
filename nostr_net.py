@@ -58,9 +58,14 @@ UNROUTABLE_HOSTNAME_SUFFIXES = (
 _DNS_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
 
 
+_CONTROL_CATEGORIES = frozenset(("Cc", "Cf"))
+
+
 def has_disallowed_control_chars(value: str) -> bool:
     """Return True if ``value`` contains any Unicode Cc/Cf control characters."""
-    return any(unicodedata.category(ch) in {"Cc", "Cf"} for ch in value)
+    if value.isascii() and value.isprintable():
+        return False
+    return any(unicodedata.category(ch) in _CONTROL_CATEGORIES for ch in value)
 
 
 def sanitize_log_text(value: Any, max_len: int = 200) -> str:
