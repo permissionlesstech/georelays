@@ -17,6 +17,7 @@ import ipaddress
 import json
 import logging
 import queue
+import re
 import secrets
 import socket
 import ssl
@@ -56,6 +57,7 @@ UNROUTABLE_HOSTNAME_SUFFIXES = (
     ".test",
 )
 _DNS_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
 
 def has_disallowed_control_chars(value: str) -> bool:
@@ -100,11 +102,7 @@ def is_valid_public_dns_hostname(host: str) -> bool:
         return False
 
     for label in labels:
-        if not (1 <= len(label) <= 63):
-            return False
-        if label[0] == "-" or label[-1] == "-":
-            return False
-        if any(ch not in _DNS_LABEL_CHARS for ch in label):
+        if _DNS_LABEL_RE.match(label) is None:
             return False
     return True
 
