@@ -49,9 +49,13 @@ class GeoIPDatabase:
             
             # Extract
             print("Extracting database...")
+            # A partial file at db_path would be reused by every later run,
+            # so only move the database there once it is complete.
+            partial_path = f"{self.db_path}.part"
             with gzip.open(DB_FILENAME_GZ, 'rb') as f_in:
-                with open(self.db_path, 'wb') as f_out:
+                with open(partial_path, 'wb') as f_out:
                     shutil.copyfileobj(f_in, f_out)
+            os.replace(partial_path, self.db_path)
             
             # Cleanup gz
             os.remove(DB_FILENAME_GZ)
