@@ -160,6 +160,43 @@ class CanonicalRelayUrlTests(unittest.TestCase):
                 self.assertEqual([row["Relay URL"] for row in csv.DictReader(f)], expected)
 
 
+class ProbeTests(unittest.IsolatedAsyncioTestCase):
+    async def probe(self, *replies):
+        discovery = NostrRelayDiscovery(
+            "wss://relay.example.com", private_key="01".zfill(64)
+        )
+        websocket = FakeWebSocket([json.dumps(reply) for reply in replies])
+        with patch.object(discovery, "generate_subscription_id", return_value="sub"):
+            result = await discovery._probe_on_socket(
+                websocket, "wss://relay.example.com"
+            )
+        return result, websocket.sent
+
+    async def test_notice_before_eose_does_not_fail_the_relay(self):
+        result, sent = await self.probe(["NOTICE", "welcome"], ["EOSE", "sub"])
+        self.assertEqual(result, (True, False))
+        self.assertEqual([message[0] for message in sent], ["REQ", "CLOSE"])
+
+    async def test_auth_challenge_after_rejected_req(self):
+        with patch.object(
+            NostrRelayDiscovery, "build_auth_event", return_value={"id": "auth"}
+        ):
+            result, sent = await self.probe(
+                ["CLOSED", "sub", "auth-required: sign in"],
+                ["AUTH", "challenge"],
+                ["OK", "auth", True, ""],
+                ["EOSE", "sub"],
+            )
+        self.assertEqual(result, (True, True))
+        self.assertEqual(
+            [message[0] for message in sent], ["REQ", "AUTH", "REQ", "CLOSE"]
+        )
+
+    async def test_closed_subscription_still_fails(self):
+        result, _ = await self.probe(["CLOSED", "sub", "restricted: members only"])
+        self.assertEqual(result, (False, False))
+
+
 class NormalizeRelayUrlTests(unittest.TestCase):
     def setUp(self):
         self.discovery = NostrRelayDiscovery("wss://relay.example.com")
