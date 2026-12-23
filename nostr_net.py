@@ -17,6 +17,7 @@ import ipaddress
 import json
 import logging
 import queue
+import re
 import secrets
 import socket
 import ssl
@@ -56,6 +57,7 @@ UNROUTABLE_HOSTNAME_SUFFIXES = (
     ".test",
 )
 _DNS_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
+_FORBIDDEN_URL_CHARS_RE = re.compile(r'[ \t\r\n"\'?#@\\`<>]')
 
 
 def has_disallowed_control_chars(value: str) -> bool:
@@ -134,7 +136,7 @@ def normalize_strict_relay_url(
     cleaned = raw_url.strip(" \t\r\n")
     if not cleaned or not cleaned.isascii() or has_disallowed_control_chars(cleaned):
         return ""
-    if any(ch in cleaned for ch in (" ", "\t", "\r", "\n", '"', "'", "?", "#", "@", "\\", "`", "<", ">")):
+    if _FORBIDDEN_URL_CHARS_RE.search(cleaned) is not None:
         return ""
 
     if "://" in cleaned:
