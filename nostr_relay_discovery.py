@@ -10,8 +10,10 @@ import argparse
 import asyncio
 import base64
 from collections import deque
+from pathlib import Path
 from dataclasses import dataclass, field
 import heapq
+import hashlib
 import json
 import logging
 import os
@@ -24,6 +26,8 @@ from urllib.parse import urlparse
 from embit import ec
 import websockets
 import websockets.exceptions
+
+from discovery_graph_cache import DiscoveryGraphCache
 
 from nostr_net import (
     AsyncDNSResolver,
@@ -65,6 +69,12 @@ _RELAY_URL_PATTERN = re.compile(
 _NORMALIZE_WSS_PATTERN = re.compile(
     r"^(wss://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?)/?\Z"
 )
+
+
+@dataclass
+class FetchObservation:
+    events: List[Dict]
+    complete: bool
 
 
 @dataclass
@@ -127,6 +137,7 @@ class NostrRelayDiscovery:
         prefer_nip65: bool = True,
         save_interval: float = DEFAULT_SAVE_INTERVAL,
         allow_private_ips: bool = False,
+        graph_cache_file: Optional[str] = None,
     ):
         self.initial_relay = initial_relay
         self.max_depth = max_depth
@@ -155,6 +166,27 @@ class NostrRelayDiscovery:
         self.allow_private_ips = bool(allow_private_ips)
 
         self.private_key = self._load_private_key(private_key)
+        self._graph_cache: Optional[DiscoveryGraphCache] = None
+        if graph_cache_file is not None:
+            if allow_private_ips or not prefer_nip65:
+                raise ValueError("graph cache requires strict public NIP-65 discovery")
+            cache_path = Path(graph_cache_file).resolve()
+            outputs = [Path(output_file).resolve()]
+            if bitchat_output_file:
+                outputs.append(Path(bitchat_output_file).resolve())
+            if cache_path in outputs:
+                raise ValueError("graph cache must not overwrite a relay output")
+            # Avoid sharing observed edges across different explicitly supplied
+            # authentication identities. No key material is stored. Ephemeral
+            # keys use a stable anonymous scope for the normal public crawl.
+            scope = (hashlib.sha256(self.private_key.xonly()).hexdigest()
+                     if private_key else "ephemeral")
+            self._graph_cache = DiscoveryGraphCache(cache_path, int(time.time()), scope)
+            if self._graph_cache.load():
+                logger.info("Loaded discovery graph cache for %d sources", len(self._graph_cache.sources))
+            else:
+                logger.info("No valid discovery graph cache; starting with full crawl")
+
         self._signer = NostrSigner(self.private_key)
         self._ssl_context = create_shared_ssl_context()
         self._dns_resolver = AsyncDNSResolver(
@@ -392,7 +424,25 @@ class NostrRelayDiscovery:
         idle_timeout: Optional[float] = None,
     ) -> List[Dict]:
         """Fetch events matching ``filter_req`` on an already-open WebSocket."""
+        return (await self._fetch_filter_observation(
+            websocket, relay_url, filter_req, allowed_kinds,
+            overall_timeout=overall_timeout, idle_timeout=idle_timeout,
+        )).events
+
+    async def _fetch_filter_observation(
+        self,
+        websocket,
+        relay_url: str,
+        filter_req: Dict[str, Any],
+        allowed_kinds: Tuple[int, ...],
+        *,
+        overall_timeout: Optional[float] = None,
+        idle_timeout: Optional[float] = None,
+    ) -> FetchObservation:
+        """Retain whether the matching subscription reached EOSE before its limit."""
         events: List[Dict] = []
+        complete = False
+        reliable = True
         limit = int(filter_req.get("limit", 300))
         subscription_id = self.generate_subscription_id()
         req_msg = ["REQ", subscription_id, filter_req]
@@ -413,27 +463,34 @@ class NostrRelayDiscovery:
                 break
             step_timeout = min(idle_budget, remaining)
             try:
-                data, _ = await self._receive_with_auth_state(
+                data, did_auth = await self._receive_with_auth_state(
                     websocket, relay_url, step_timeout, req_msg
                 )
+                # Authentication can consume interleaved frames; do not advance
+                # a graph cursor from such a response.
+                reliable = reliable and not did_auth
             except asyncio.TimeoutError:
                 # Relay stopped streaming without EOSE; do not stall up to 30s.
                 break
             except (json.JSONDecodeError, ValueError) as exc:
                 logger.debug("Failed to parse message from %s: %s", relay_url, exc)
+                reliable = False
                 continue
 
             if not isinstance(data, list) or len(data) < 2:
                 continue
 
             msg_type = data[0]
-            if msg_type == "EVENT" and data[1] == subscription_id and len(data) >= 3:
-                event = data[2]
+            if msg_type == "EVENT" and data[1] == subscription_id:
+                event = data[2] if len(data) >= 3 else None
                 if isinstance(event, dict) and event.get("kind") in allowed_kinds:
                     events.append(event)
                     if len(events) >= limit:
                         break
+                else:
+                    reliable = False
             elif msg_type == "EOSE" and data[1] == subscription_id:
+                complete = reliable
                 break
             elif msg_type == "CLOSED" and data[1] == subscription_id:
                 # Subscription permanently closed (AUTH retries already handled)
@@ -444,7 +501,7 @@ class NostrRelayDiscovery:
         except Exception:
             pass
 
-        return events
+        return FetchObservation(events, complete)
 
     async def _fetch_discovery_events_on_socket(
         self,
@@ -496,6 +553,48 @@ class NostrRelayDiscovery:
                 )
             events.extend(fallback_events)
         return events
+
+    async def _fetch_discovery_edges_on_socket(
+        self, websocket, relay_url: str, kind3_sem: asyncio.Semaphore
+    ) -> Set[str]:
+        cache = self._graph_cache
+        if cache is None:
+            events = await self._fetch_discovery_events_on_socket(
+                websocket, relay_url, kind3_sem=kind3_sem
+            )
+            return self.extract_relays_from_events(events)
+
+        since = cache.since(relay_url)
+        request = {"kinds": [10002], "limit": 300}
+        if since is not None:
+            request["since"] = since
+        observed = await self._fetch_filter_observation(
+            websocket, relay_url, request, (10002,)
+        )
+        edges = self.extract_relays_from_events(observed.events)
+        full = since is None
+
+        # An empty delta is not evidence that the relay lacks NIP-65 lists.
+        # Preserve the existing full-query kind-3 fallback only for full scans.
+        if full and len(observed.events) < NIP65_FALLBACK_THRESHOLD:
+            if observed.complete:
+                cache.forget(relay_url)
+            async with kind3_sem:
+                fallback = await self._fetch_filter_on_socket(
+                    websocket, relay_url, {"kinds": [3], "limit": 30}, (3,),
+                    overall_timeout=min(self.fetch_timeout, 6.0),
+                    idle_timeout=min(self.idle_timeout, 2.0),
+                )
+            return edges | self.extract_relays_from_events(fallback) | cache.known_edges(relay_url)
+        return cache.observe(relay_url, edges, full=full, complete=observed.complete)
+
+    def save_graph_cache(self) -> None:
+        """Persist only after a completed discovery and successful output write."""
+        if self._graph_cache is not None:
+            try:
+                self._graph_cache.save()
+            except (OSError, ValueError) as exc:
+                logger.warning("Unable to save discovery graph cache: %s", exc)
 
     async def test_relay_connection(self, relay_url: str) -> bool:
         """Test if a relay is functioning by attempting to connect and validate Nostr protocol responses"""
@@ -702,10 +801,10 @@ class NostrRelayDiscovery:
         fetch_only: bool,
         fetch_sem: asyncio.Semaphore,
         kind3_sem: asyncio.Semaphore,
-    ) -> Tuple[bool, List[Dict], bool]:
+    ) -> Tuple[bool, Set[str], bool]:
         """Connect once to ``relay_url``, probe, optionally check BitChat, and fetch events.
 
-        Returns ``(is_functioning, events, is_bitchat)``.
+        Returns ``(is_functioning, discovered_urls, is_bitchat)``.
         """
         connect_kwargs = await self._dns_resolver.prepare_connect_kwargs(
             relay_url,
@@ -714,11 +813,11 @@ class NostrRelayDiscovery:
             close_timeout=self.close_timeout,
         )
         if connect_kwargs is None:
-            return (fetch_only, [], False)
+            return (fetch_only, set(), False)
 
         is_functioning = fetch_only
         is_bitchat = False
-        events: List[Dict] = []
+        discovered_urls: Set[str] = set()
 
         try:
             async with websockets.connect(relay_url, **connect_kwargs) as websocket:
@@ -729,7 +828,7 @@ class NostrRelayDiscovery:
                         websocket, relay_url
                     )
                     if not is_functioning:
-                        return False, [], False
+                        return False, set(), False
 
                 if self.check_bitchat and relay_url not in self._bitchat_checked:
                     self._bitchat_checked.add(relay_url)
@@ -750,24 +849,28 @@ class NostrRelayDiscovery:
                 if should_fetch:
                     async with fetch_sem:
                         try:
-                            events = await self._fetch_discovery_events_on_socket(
-                                websocket, relay_url, kind3_sem=kind3_sem
+                            discovered_urls = await self._fetch_discovery_edges_on_socket(
+                                websocket, relay_url, kind3_sem
                             )
                         except websockets.exceptions.ConnectionClosed:
                             # Some relays close after CLOSE/BitChat check; fall back once.
-                            events = await self.fetch_events(relay_url)
+                            discovered_urls = self.extract_relays_from_events(await self.fetch_events(relay_url))
+                            if self._graph_cache is not None:
+                                discovered_urls |= self._graph_cache.known_edges(relay_url)
                         except Exception as exc:
                             logger.debug(
                                 "Error fetching events on reused socket for %s: %s",
                                 relay_url,
                                 exc,
                             )
+                            if self._graph_cache is not None:
+                                discovered_urls = self._graph_cache.known_edges(relay_url)
 
-            return is_functioning, events, is_bitchat
+            return is_functioning, discovered_urls, is_bitchat
 
         except Exception as exc:
             logger.debug("Failed processing relay %s: %s", relay_url, exc)
-            return (fetch_only, [], is_bitchat)
+            return (fetch_only, set(), is_bitchat)
 
     async def discover_relays(self) -> Set[str]:
         """Main discovery method using continuous async worker-pool BFS."""
@@ -884,7 +987,7 @@ class NostrRelayDiscovery:
 
                     active_workers += 1
                     try:
-                        is_ok, events, is_bitchat = await self._probe_and_fetch_relay(
+                        is_ok, new_relays, is_bitchat = await self._probe_and_fetch_relay(
                             relay_url,
                             should_fetch=should_fetch,
                             fetch_only=fetch_only,
@@ -908,8 +1011,7 @@ class NostrRelayDiscovery:
                                 if relay_url in self._existing_relays:
                                     self.stats.existing_relays_failed += 1
 
-                        if events:
-                            new_relays = self.extract_relays_from_events(events)
+                        if new_relays:
                             child_depth = effective_depth + 1
                             if child_depth <= self.max_depth:
                                 added_any = False
@@ -1111,6 +1213,11 @@ async def main():
         help="Query kinds [3, 10002] together instead of NIP-65 (kind 10002) first",
     )
     parser.add_argument(
+        "--graph-cache",
+        metavar="PATH",
+        help="Experimental gzip cache of public discovery edges; omitted by default",
+    )
+    parser.add_argument(
         "--private-key",
         default=os.environ.get("NOSTR_PRIVATE_KEY")
         or os.environ.get("NOSTR_SECRET_KEY"),
@@ -1132,6 +1239,9 @@ async def main():
 
     args = parser.parse_args()
 
+    if args.graph_cache and (args.allow_private or args.legacy_fetch):
+        parser.error("--graph-cache cannot be combined with --allow-private or --legacy-fetch")
+
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 
@@ -1151,6 +1261,7 @@ async def main():
         bitchat_timeout=args.bitchat_timeout,
         prefer_nip65=not args.legacy_fetch,
         allow_private_ips=args.allow_private,
+        graph_cache_file=args.graph_cache,
     )
     if not discovery.is_valid_relay_url(args.initial_relay):
         print(f"Error: Invalid relay URL: {args.initial_relay}")
@@ -1170,6 +1281,8 @@ async def main():
         discovery.save_results()
         if discovery.bitchat_output_file:
             discovery.save_bitchat_results()
+
+        discovery.save_graph_cache()
 
         return 0
 
