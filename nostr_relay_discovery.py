@@ -337,49 +337,59 @@ class NostrRelayDiscovery:
         req_msg = ["REQ", subscription_id, {"kinds": [1], "limit": 1}]
         await websocket.send(compact_json(req_msg))
 
-        try:
-            data, did_auth = await self._receive_with_auth_state(
-                websocket, relay_url, float(self.connection_timeout), req_msg
-            )
-        except asyncio.TimeoutError:
-            logger.debug("Timeout waiting for response from %s", relay_url)
-            return False, False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + float(self.connection_timeout)
+        did_auth = False
 
-        if not isinstance(data, list) or len(data) < 2:
-            logger.debug("Invalid Nostr message format from %s", relay_url)
-            return False, did_auth
+        while True:
+            try:
+                data, authed_now = await self._receive_with_auth_state(
+                    websocket, relay_url, deadline - loop.time(), req_msg
+                )
+            except asyncio.TimeoutError:
+                logger.debug("Timeout waiting for response from %s", relay_url)
+                return False, did_auth
+            did_auth = did_auth or authed_now
 
-        message_type = data[0]
-        message_subscription_id = data[1]
+            if not isinstance(data, list) or len(data) < 2:
+                logger.debug("Invalid Nostr message format from %s", relay_url)
+                return False, did_auth
 
-        if message_subscription_id != subscription_id:
+            message_type = data[0]
+
+            # NOTICE carries free text instead of a subscription ID, and a relay
+            # may send one (e.g. a greeting) before answering the REQ.
+            if message_type == "NOTICE":
+                logger.debug(
+                    "Received NOTICE from %s: %s",
+                    sanitize_log_text(relay_url),
+                    sanitize_log_text(data[1]),
+                )
+                continue
+
+            if data[1] != subscription_id:
+                continue
+
+            if message_type in ("EVENT", "EOSE"):
+                await websocket.send(compact_json(["CLOSE", subscription_id]))
+                return True, did_auth
+
+            # The AUTH challenge can follow the rejection; the REQ is resent
+            # once authentication succeeds.
+            if (
+                message_type == "CLOSED"
+                and not did_auth
+                and len(data) > 2
+                and str(data[2]).startswith("auth-required:")
+            ):
+                continue
+
             logger.debug(
-                "Subscription ID mismatch from %s: expected %s, got %s",
-                relay_url,
-                subscription_id,
-                message_subscription_id,
-            )
-            return False, did_auth
-
-        if message_type in ("EVENT", "EOSE"):
-            await websocket.send(compact_json(["CLOSE", subscription_id]))
-            return True, did_auth
-
-        if message_type == "NOTICE":
-            notice_message = data[2] if len(data) > 2 else "unknown"
-            logger.debug(
-                "Received NOTICE from %s: %s",
+                "Unexpected message type from %s: %s",
                 sanitize_log_text(relay_url),
-                sanitize_log_text(notice_message),
+                sanitize_log_text(message_type),
             )
             return False, did_auth
-
-        logger.debug(
-            "Unexpected message type from %s: %s",
-            sanitize_log_text(relay_url),
-            sanitize_log_text(message_type),
-        )
-        return False, did_auth
 
     async def _fetch_filter_on_socket(
         self,
