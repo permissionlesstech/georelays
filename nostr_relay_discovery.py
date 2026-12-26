@@ -77,6 +77,26 @@ class FetchObservation:
     complete: bool
 
 
+class _AuthTrackingSocket:
+    """Track NIP-42 attempts across probe, BitChat check and graph queries.
+
+    Only anonymous-cache sockets need this wrapper. An AUTH sent on the
+    socket can change which graph events are visible to an ephemeral key.
+    """
+
+    def __init__(self, websocket):
+        self.websocket = websocket
+        self.auth_attempted = False
+
+    async def send(self, message):
+        if isinstance(message, str) and message.startswith('["AUTH",'):
+            self.auth_attempted = True
+        return await self.websocket.send(message)
+
+    async def recv(self):
+        return await self.websocket.recv()
+
+
 @dataclass
 class RelayDiscoveryStats:
     """Statistics for the relay discovery process"""
@@ -478,6 +498,7 @@ class NostrRelayDiscovery:
                 continue
 
             if not isinstance(data, list) or len(data) < 2:
+                reliable = False
                 continue
 
             msg_type = data[0]
@@ -485,6 +506,15 @@ class NostrRelayDiscovery:
                 event = data[2] if len(data) >= 3 else None
                 if isinstance(event, dict) and event.get("kind") in allowed_kinds:
                     events.append(event)
+                    if self._graph_cache is not None:
+                        # Malformed event payloads must not move a persistent
+                        # cursor. Keep the baseline extraction behavior.
+                        tags = event.get("tags")
+                        stamp = event.get("created_at")
+                        if (type(stamp) is not int or stamp < 0
+                                or not isinstance(tags, list)
+                                or any(not isinstance(tag, list) for tag in tags)):
+                            reliable = False
                     if len(events) >= limit:
                         break
                 else:
@@ -558,7 +588,9 @@ class NostrRelayDiscovery:
         self, websocket, relay_url: str, kind3_sem: asyncio.Semaphore
     ) -> Set[str]:
         cache = self._graph_cache
-        if cache is None:
+        if cache is None or self._anonymous_auth_attempted(websocket):
+            if cache is not None:
+                cache.forget(relay_url)
             events = await self._fetch_discovery_events_on_socket(
                 websocket, relay_url, kind3_sem=kind3_sem
             )
@@ -571,6 +603,15 @@ class NostrRelayDiscovery:
         observed = await self._fetch_filter_observation(
             websocket, relay_url, request, (10002,)
         )
+        if self._anonymous_auth_attempted(websocket):
+            # AUTH during a delta may change the observed view. Do not mix
+            # that view with a prior ephemeral identity; perform a full query
+            # on the current socket and keep the source out of the cache.
+            cache.forget(relay_url)
+            events = await self._fetch_discovery_events_on_socket(
+                websocket, relay_url, kind3_sem=kind3_sem
+            )
+            return self.extract_relays_from_events(events)
         edges = self.extract_relays_from_events(observed.events)
         full = since is None
 
@@ -585,8 +626,23 @@ class NostrRelayDiscovery:
                     overall_timeout=min(self.fetch_timeout, 6.0),
                     idle_timeout=min(self.idle_timeout, 2.0),
                 )
+            if self._anonymous_auth_attempted(websocket):
+                cache.forget(relay_url)
             return edges | self.extract_relays_from_events(fallback) | cache.known_edges(relay_url)
         return cache.observe(relay_url, edges, full=full, complete=observed.complete)
+
+    @staticmethod
+    def _anonymous_auth_attempted(websocket) -> bool:
+        return isinstance(websocket, _AuthTrackingSocket) and websocket.auth_attempted
+
+    def _cached_edges_after_failure(self, websocket, relay_url: str) -> Set[str]:
+        cache = self._graph_cache
+        if cache is None:
+            return set()
+        if self._anonymous_auth_attempted(websocket):
+            cache.forget(relay_url)
+            return set()
+        return cache.known_edges(relay_url)
 
     def save_graph_cache(self) -> None:
         """Persist only after a completed discovery and successful output write."""
@@ -821,6 +877,8 @@ class NostrRelayDiscovery:
 
         try:
             async with websockets.connect(relay_url, **connect_kwargs) as websocket:
+                if self._graph_cache is not None and self._graph_cache.scope == "ephemeral":
+                    websocket = _AuthTrackingSocket(websocket)
                 socket_authed = False
 
                 if not fetch_only:
@@ -855,16 +913,14 @@ class NostrRelayDiscovery:
                         except websockets.exceptions.ConnectionClosed:
                             # Some relays close after CLOSE/BitChat check; fall back once.
                             discovered_urls = self.extract_relays_from_events(await self.fetch_events(relay_url))
-                            if self._graph_cache is not None:
-                                discovered_urls |= self._graph_cache.known_edges(relay_url)
+                            discovered_urls |= self._cached_edges_after_failure(websocket, relay_url)
                         except Exception as exc:
                             logger.debug(
                                 "Error fetching events on reused socket for %s: %s",
                                 relay_url,
                                 exc,
                             )
-                            if self._graph_cache is not None:
-                                discovered_urls = self._graph_cache.known_edges(relay_url)
+                            discovered_urls = self._cached_edges_after_failure(websocket, relay_url)
 
             return is_functioning, discovered_urls, is_bitchat
 

@@ -105,9 +105,12 @@ ordinary full discovery. The scheduled workflow does not enable this option.
 Use a dedicated local cache path, do not commit it, and serialize runs sharing
 that path. The cache is separated by explicitly supplied authentication identity
 and should be treated as potentially sensitive if used with an authorized key.
-Finite overlap cannot guarantee discovery of arbitrary backdated events; verify
-live coverage with periodic full-crawl comparisons before enabling it in
-automation. Omit the flag to retain the original behavior.
+With an ephemeral identity, any socket attempting NIP-42 authentication is
+full-crawled without caching its edges. Delta queries conservatively retain
+previous edges until a successful full audit, so removed announcements can
+cause extra fresh probes. Finite overlap cannot guarantee discovery of arbitrary
+backdated events; verify live coverage with periodic full-crawl comparisons
+before enabling it in automation. Omit the flag to retain the original behavior.
 
 A reproducible offline benchmark using the real worker pool and synthetic
 production-sized graph is included:

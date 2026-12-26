@@ -10,6 +10,7 @@ import argparse
 import asyncio
 from collections import Counter
 import contextlib
+import hashlib
 import io
 import json
 import logging
@@ -164,8 +165,14 @@ async def crawl(fixture, day, cache_path=None, require_cache=False):
         elapsed = time.perf_counter() - started
         assert crawler.functioning_relays == fixture.live
         assert crawler.bitchat_relays == fixture.bitchat
+        def digest(urls):
+            return hashlib.sha256("\n".join(sorted(urls)).encode()).hexdigest()
+
         return {"seconds_including_state": elapsed, "functioning": len(crawler.functioning_relays),
                 "bitchat": len(crawler.bitchat_relays), "visited": len(crawler.visited_relays),
+                "visited_sha256": digest(crawler.visited_relays),
+                "functioning_sha256": digest(crawler.functioning_relays),
+                "bitchat_sha256": digest(crawler.bitchat_relays),
                 **dict(net.count)}
 
 
@@ -184,7 +191,8 @@ async def benchmark(n, reps):
                 if mode == "incremental":
                     warm.write_bytes(snapshot)
                 result[mode] = await crawl(fixture, 101, warm if mode == "incremental" else None, mode == "incremental")
-            for key in ("visited", "functioning", "bitchat", "dns", "connect", "EVENT"):
+            for key in ("visited", "functioning", "bitchat", "dns", "connect", "EVENT",
+                        "visited_sha256", "functioning_sha256", "bitchat_sha256"):
                 assert result["full"][key] == result["incremental"][key], (key, result)
             runs.append(result)
     summary = {mode: {key: statistics.median(row[mode][key] for row in runs)

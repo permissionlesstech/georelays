@@ -26,7 +26,7 @@ MAX_EDGES_PER_SOURCE = 1000
 MAX_EDGES = 250_000
 MAX_COMPRESSED_BYTES = 16 * 1024 * 1024
 MAX_RAW_BYTES = 64 * 1024 * 1024
-VERSION = 1
+VERSION = 2  # Anonymous snapshots must exclude all AUTH-attempted sockets.
 
 
 @dataclass
