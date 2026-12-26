@@ -410,6 +410,71 @@ class WireAndAuthenticationStressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.cache.since(SOURCE))
         full.assert_awaited_once()
 
+    async def test_actual_nip42_retry_forces_full_query_and_discards_cache(self):
+        """Drive the actual AUTH handler, including its signed retry request."""
+        class ChallengeSocket:
+            def __init__(self):
+                self.queue = asyncio.Queue()
+                self.requests = []
+                self.auth_events = []
+                self.challenged = False
+
+            async def recv(self):
+                return await self.queue.get()
+
+            async def send(self, raw):
+                msg = json.loads(raw)
+                if msg[0] == "AUTH":
+                    event = msg[1]
+                    self.auth_events.append(event)
+                    await self.queue.put(json.dumps(["OK", event["id"], True, ""]))
+                elif msg[0] == "REQ":
+                    sub, flt = msg[1:]
+                    self.requests.append(flt)
+                    if not self.challenged:
+                        self.challenged = True
+                        await self.queue.put(json.dumps(["AUTH", "challenge"]))
+                    else:
+                        event = {"kind": 10002, "created_at": 100 * DAY,
+                                 "tags": [["r", NEW]]}
+                        await self.queue.put(json.dumps(["EVENT", sub, event]))
+                        await self.queue.put(json.dumps(["EOSE", sub]))
+
+        self.crawler.fetch_timeout = 2.0
+        self.crawler.idle_timeout = .5
+        raw_socket = ChallengeSocket()
+        socket = _AuthTrackingSocket(raw_socket)
+        edges = await self.crawler._fetch_discovery_edges_on_socket(socket, SOURCE, self.sem)
+        self.assertEqual(edges, {NEW})
+        self.assertEqual(len(raw_socket.auth_events), 1)
+        event = raw_socket.auth_events[0]
+        self.assertEqual(event["kind"], 22242)
+        self.assertIn(["challenge", "challenge"], event["tags"])
+        self.assertEqual(len(raw_socket.requests), 3)
+        self.assertIn("since", raw_socket.requests[0])
+        self.assertEqual(raw_socket.requests[0], raw_socket.requests[1])
+        self.assertNotIn("since", raw_socket.requests[2])
+        self.assertIsNone(self.cache.since(SOURCE))
+
+    async def test_cancelled_fetch_preserves_persisted_cursor(self):
+        self.cache.save()
+        before = self.path.read_bytes()
+        original = self.cache.sources[SOURCE].last_refresh
+
+        async def wait_forever(*args):
+            await asyncio.Event().wait()
+
+        with patch.object(self.crawler, "_fetch_filter_observation", side_effect=wait_forever):
+            pending = asyncio.create_task(
+                self.crawler._fetch_discovery_edges_on_socket(None, SOURCE, self.sem))
+            await asyncio.sleep(0)
+            pending.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.cache.sources[SOURCE].last_refresh, original)
+        self.assertEqual(self.cache.known_edges(SOURCE), {EDGE})
+
     async def test_failed_auth_fetch_does_not_reuse_old_identity_edges(self):
         socket = self.Socket()
 
