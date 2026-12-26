@@ -1,0 +1,8 @@
+# Matplotlib 3.11 raises a LinearRing error with Cartopy 0.25.0.
+# Preserve the known-compatible rendering pair.
+matplotlib==3.10.9
+cartopy==0.25.0
+pandas
+numpy
+folium
+scipy
