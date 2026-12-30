@@ -1,0 +1,38 @@
+name: Check Relay Map Rendering
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/relay-maps.yml'
+      - '.github/workflows/relay-maps-check.yml'
+      - 'requirements-map.txt'
+      - 'scripts/generate_relay_map.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: requirements-map.txt
+      - name: Install binary dependencies
+        run: |
+          /usr/bin/time -p python -m pip install --only-binary=:all: -r requirements-map.txt
+          python -m pip check
+      - name: Regenerate all three maps
+        run: |
+          rm -f assets/relay_locations_static.png assets/relay_locations_heatmap.png assets/relay_locations_interactive.html
+          /usr/bin/time -p python scripts/generate_relay_map.py
+          test -s assets/relay_locations_static.png
+          test -s assets/relay_locations_heatmap.png
+          test -s assets/relay_locations_interactive.html
